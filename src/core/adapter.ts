@@ -73,6 +73,7 @@ export interface RawChat {
   canSend: boolean;
   isUnpromoted: boolean;
   selfInGroup: boolean;
+  isDeviceChat: boolean;
 }
 
 export interface RawMessage {
@@ -405,11 +406,20 @@ export class CoreAdapter {
     this.cleanupOrphan();
     this.stderrTail = "";
 
-    const child = spawn(binary, [], {
-      env: this.safeEnv(),
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    });
+    // Run under umask 077 so every Core-created database/WAL/blob file is
+    // owner-only, without changing Pi's process-wide umask. On Linux sh execs
+    // the binary in the same PID, so orphan checks still match.
+    const useShell = process.platform !== "win32" && fs.existsSync("/bin/sh");
+    const child = useShell
+      ? spawn("/bin/sh", ["-c", 'umask 077; exec "$1"', "sh", binary], {
+          env: this.safeEnv(),
+          stdio: ["pipe", "pipe", "pipe"],
+        })
+      : spawn(binary, [], {
+          env: this.safeEnv(),
+          stdio: ["pipe", "pipe", "pipe"],
+          windowsHide: true,
+        });
     this.child = child;
     this.spawnCount++;
 
@@ -595,42 +605,78 @@ export class CoreAdapter {
   }): Promise<void> {
     const accountId = this.needAccount();
     const rpc = this.rpc();
+    const addTransport = async (param: T.EnteredLoginParam) => {
+      await withTimeout(rpc.addOrUpdateTransport(accountId, param), 120000, "addOrUpdateTransport");
+    };
     if (input.customAddr && input.customPassword) {
-      await withTimeout(
-        rpc.addOrUpdateTransport(accountId, {
-          addr: input.customAddr,
-          password: input.customPassword,
-          imapServer: null,
-          imapPort: null,
-          imapFolder: null,
-          imapSecurity: null,
-          imapUser: null,
-          smtpServer: null,
-          smtpPort: null,
-          smtpSecurity: null,
-          smtpUser: null,
-          smtpPassword: null,
-          certificateChecks: null,
-        } as unknown as T.EnteredLoginParam),
-        120000,
-        "provision custom transport",
-      );
-    } else if (input.relayInput) {
-      let qr = input.relayInput.trim();
-      if (!qr.startsWith("DCACCOUNT:") && !qr.startsWith("DCLOGIN:")) {
-        const relay = qr.startsWith("http://") || qr.startsWith("https://") ? qr.replace(/\/+$/, "") : `https://${qr}`;
-        if (!relay.startsWith("https://")) {
+      await addTransport({
+        addr: input.customAddr,
+        password: input.customPassword,
+        imapServer: null,
+        imapPort: null,
+        imapFolder: null,
+        imapSecurity: null,
+        imapUser: null,
+        smtpServer: null,
+        smtpPort: null,
+        smtpSecurity: null,
+        smtpUser: null,
+        smtpPassword: null,
+        certificateChecks: null,
+      });
+    } else {
+      let qr = input.relayInput?.trim() ?? "";
+      if (!qr && process.env.PI_DC_RELAY_URL) qr = process.env.PI_DC_RELAY_URL.trim();
+      if (!qr) qr = "https://nine.testrun.org/new";
+      if (qr.startsWith("DCLOGIN:")) {
+        // Private provisioning login QR supplied by the operator.
+        await withTimeout(rpc.addTransportFromQr(accountId, qr), 120000, "addTransportFromQr");
+      } else {
+        let relayUrl: string;
+        if (qr.startsWith("DCACCOUNT:")) {
+          relayUrl = qr.slice("DCACCOUNT:".length).trim();
+        } else {
+          relayUrl = qr;
+        }
+        if (!/^https?:\/\//i.test(relayUrl)) relayUrl = `https://${relayUrl}`;
+        const url = new URL(relayUrl);
+        if (url.protocol !== "https:" && url.protocol !== "http:") {
           throw new DcError("invalid_input", "chatmail relay must be an https URL");
         }
-        qr = `DCACCOUNT:${relay.endsWith("/new") ? relay : `${relay}/new`}`;
+        // Use the relay's documented /new account endpoint and configure
+        // explicit working ports (993 SSL / 587 STARTTLS). This mirrors what
+        // DCACCOUNT QR provisioning does in Core without depending on port 465.
+        const accountUrl = url.pathname && url.pathname !== "/" ? url.toString() : `${url.origin}/new`;
+        let credentials: { email?: unknown; password?: unknown };
+        try {
+          const response = await withTimeout(fetch(accountUrl, { method: "POST" }), 30000, "relay account creation");
+          if (!response.ok) {
+            throw new Error(`relay account creation returned HTTP ${response.status}`);
+          }
+          credentials = (await response.json()) as { email?: unknown; password?: unknown };
+        } catch (err) {
+          throw new DcError("core_unavailable", `chatmail relay provisioning failed: ${(err as Error).message}`);
+        }
+        if (typeof credentials.email !== "string" || typeof credentials.password !== "string") {
+          throw new DcError("core_unavailable", "relay account creation response did not include email/password");
+        }
+        const smtpPort = Number(process.env.PI_DC_SMTP_PORT ?? "587");
+        await addTransport({
+          addr: credentials.email,
+          password: credentials.password,
+          imapServer: url.hostname,
+          imapPort: 993,
+          imapFolder: null,
+          imapSecurity: "ssl",
+          imapUser: null,
+          smtpServer: url.hostname,
+          smtpPort,
+          smtpSecurity: smtpPort === 465 ? "ssl" : "starttls",
+          smtpUser: null,
+          smtpPassword: null,
+          certificateChecks: "strict",
+        });
       }
-      const info = await withTimeout(rpc.checkQr(accountId, qr), 10000, "checkQr provisioning");
-      if (info.kind !== "account" && info.kind !== "login") {
-        throw new DcError("invalid_input", `provisioning QR is not an account/login QR (got ${info.kind})`);
-      }
-      await withTimeout(rpc.addTransportFromQr(accountId, qr), 120000, "addTransportFromQr");
-    } else {
-      await withTimeout(rpc.initTransports(accountId, null), 120000, "initTransports");
     }
     // Configure writes may still be settling; verify.
     const configured = await this.isConfigured();
@@ -871,6 +917,7 @@ export class CoreAdapter {
       canSend: c.canSend,
       isUnpromoted: c.isUnpromoted,
       selfInGroup: (c as unknown as { selfInGroup?: boolean }).selfInGroup !== false,
+      isDeviceChat: (c as unknown as { isDeviceChat?: boolean }).isDeviceChat === true,
     };
   }
 

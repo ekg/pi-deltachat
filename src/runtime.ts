@@ -251,7 +251,12 @@ export class ProfileRuntime {
     this.profileName = opts.profileName;
     this.host = opts.host;
     this.nowFn = opts.clock ?? (() => Date.now());
-    this.budget = { ...DEFAULT_BUDGET, ...(opts.budget ?? {}) };
+    const envDebounce = Number(process.env.PI_DC_DEBOUNCE_MS);
+    this.budget = {
+      ...DEFAULT_BUDGET,
+      ...(Number.isFinite(envDebounce) && envDebounce >= 0 ? { debounceMs: envDebounce } : {}),
+      ...(opts.budget ?? {}),
+    };
     this.reconcileMs = opts.reconcileMs ?? (Number(process.env.PI_DC_RECONCILE_MS) || 15000);
     let workspace = "";
     try {
@@ -472,6 +477,8 @@ export class ProfileRuntime {
           `profile account id mismatch (binding ${this.binding.accountId}, Core ${account.id}); refusing to start messaging`,
         );
       }
+      // Select the verified single account before any account-scoped RPC.
+      adapter.selectAccountVerified(account.id);
       if (account.kind !== "Configured" || !(await adapter.isConfigured())) {
         throw new DcError("core_unavailable", "profile account is not configured");
       }
@@ -479,7 +486,6 @@ export class ProfileRuntime {
       if (migrationError) {
         throw new DcError("core_unavailable", `Core reported a profile migration error: ${migrationError}`);
       }
-      adapter.selectAccountVerified(account.id);
       const own = await adapter.getOwnIdentity(this.profileName);
       if (!own.fingerprint) {
         throw new DcError("core_unavailable", "could not resolve own key fingerprint; refusing to enable dispatch");
@@ -865,7 +871,7 @@ export class ProfileRuntime {
         accountId,
         address: own.address,
         fingerprint: own.fingerprint,
-        relay: relayInput ?? "chatmail:auto",
+        relay: relayInput ?? process.env.PI_DC_RELAY_URL ?? "https://nine.testrun.org/new",
         coreVersion: started.version,
         generation,
         now: this.now(),
@@ -1240,8 +1246,19 @@ export class ProfileRuntime {
     reason: string,
   ): Promise<ChatEligibility> {
     const chatRef = await this.ensureChatRow(chat, ledger);
-    const { eligibility, senders } = await this.computeEligibility(chat, ledger, refreshContacts);
+    const computed = await this.computeEligibility(chat, ledger, refreshContacts);
+    let eligibility = computed.eligibility;
+    const senders = computed.senders;
+    const specialChat = chat.isSelfTalk || chat.isDeviceChat;
+    if (specialChat) {
+      eligibility = { ...eligibility, eligible: false, reason: "special_chat" };
+    }
     this.eligibilityCache.set(chat.id, { eligibility, senders, at: this.now() });
+    if (specialChat) {
+      ledger.releaseHolds({ scope: "chat", chatRef, kinds: ["membership"], now: this.now() });
+      ledger.markChatReconciled(chatRef, this.now());
+      return eligibility;
+    }
     if (!eligibility.eligible) {
       const { holdId, shouldWarn } = ledger.setHold({
         scope: "chat",
@@ -1444,6 +1461,29 @@ export class ProfileRuntime {
     const existing = opts.priorRow ?? ledger.getIncoming(raw.id);
     const messageTs = raw.timestampMs > 0 ? raw.timestampMs : raw.receivedTimestampMs;
     const receivedTs = raw.receivedTimestampMs > 0 ? raw.receivedTimestampMs : messageTs;
+
+    // Saved Messages and the device chat are never peer conversation.
+    if (chat.isSelfTalk || chat.isDeviceChat) {
+      if (!existing) {
+        ledger.insertIncomingIfNew({
+          profileGeneration: this.generation,
+          coreMsgId: raw.id,
+          chatRef,
+          coreChatId: raw.chatId,
+          senderRef: raw.fromId === 1 ? "self" : "special",
+          senderAlias: null,
+          senderRole: null,
+          observedAt: opts.observedAt,
+          state: "ignored",
+          reason: "special_chat",
+          contentDigest: null,
+          messageTs,
+          receivedTs,
+          parentRef: null,
+        });
+      }
+      return { ack: true };
+    }
 
     // Self and system/info messages are recorded once as ignored, never wakes.
     if (raw.fromId === 1) {
@@ -1716,7 +1756,7 @@ export class ProfileRuntime {
       last,
       seen,
     );
-    let disposition = order.action;
+    let disposition = order.action === "apply" ? "applied" : order.action;
     let replyText: string | null = null;
     if (order.action === "apply") {
       if (command === "/dc pause") {
@@ -1728,8 +1768,6 @@ export class ProfileRuntime {
       } else {
         replyText = this.directStatusReply(ledger.paused);
       }
-    } else {
-      disposition = order.action;
     }
     if (!existing) {
       ledger.insertIncomingIfNew({
@@ -1742,7 +1780,7 @@ export class ProfileRuntime {
         senderRole: sender.role,
         observedAt: now,
         state: "ignored",
-        reason: disposition === "apply" ? "operator_control" : `operator_control_${disposition}`,
+        reason: order.action === "apply" ? "operator_control" : `operator_control_${disposition}`,
         contentDigest: this.computeDigest(raw),
         messageTs: raw.timestampMs,
         receivedTs: raw.receivedTimestampMs,
@@ -1752,7 +1790,7 @@ export class ProfileRuntime {
       ledger.updateIncomingFromRecord({
         coreMsgId: raw.id,
         state: "ignored",
-        reason: disposition === "apply" ? "operator_control" : `operator_control_${disposition}`,
+        reason: order.action === "apply" ? "operator_control" : `operator_control_${disposition}`,
         senderRef,
         senderAlias: sender.alias,
         senderRole: sender.role,
@@ -1770,7 +1808,7 @@ export class ProfileRuntime {
       disposition,
       appliedAt: now,
     });
-    if (disposition === "apply" && replyText) {
+    if (order.action === "apply" && replyText) {
       await this.sendOperatorControlReply({
         chatRef,
         coreChatId: raw.chatId,
@@ -1780,7 +1818,7 @@ export class ProfileRuntime {
         now,
       });
     }
-    if ((command === "/dc pause" || command === "/dc resume") && disposition === "apply") {
+    if ((command === "/dc pause" || command === "/dc resume") && order.action === "apply") {
       this.notify(`pi-deltachat: operator DM ${command} applied`, "info");
       if (command === "/dc resume") this.scheduleTick(200);
     }
@@ -1947,17 +1985,10 @@ export class ProfileRuntime {
     }
   }
 
-  private findBatchEvidence(batchId: string): {
-    found: boolean;
-    entryId: string | null;
-    completed: boolean;
-  } {
-    let entries: SessionEntryLike[];
-    try {
-      entries = this.host.entries();
-    } catch {
-      return { found: false, entryId: null, completed: false };
-    }
+  private searchEntriesForBatch(
+    entries: SessionEntryLike[],
+    batchId: string,
+  ): { found: boolean; entryId: string | null; completed: boolean } {
     let idx = -1;
     let entryId: string | null = null;
     for (let i = 0; i < entries.length; i++) {
@@ -1990,6 +2021,72 @@ export class ProfileRuntime {
     return { found: true, entryId, completed };
   }
 
+  private readSessionFileEntries(sessionFile: string): SessionEntryLike[] {
+    try {
+      const st = fs.lstatSync(sessionFile);
+      if (!st.isFile() || st.size > 64 * 1024 * 1024) return [];
+      const lines = fs.readFileSync(sessionFile, "utf8").split("\n");
+      const out: SessionEntryLike[] = [];
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const rec = JSON.parse(line) as SessionEntryLike;
+          if (rec && typeof rec === "object") out.push(rec);
+        } catch {
+          // ignore malformed trailing line
+        }
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  private findBatchEvidence(
+    batchId: string,
+    recordedSessionRef: string | null = null,
+  ): {
+    found: boolean;
+    entryId: string | null;
+    completed: boolean;
+  } {
+    let entries: SessionEntryLike[];
+    try {
+      entries = this.host.entries();
+    } catch {
+      entries = [];
+    }
+    const current = this.searchEntriesForBatch(entries, batchId);
+    if (current.found) return current;
+    // Positive evidence may live in the previous session file recorded when
+    // the batch was dispatched (session replacement / restart).
+    if (recordedSessionRef && recordedSessionRef !== this.host.sessionRef()) {
+      let file = recordedSessionRef;
+      if (file.startsWith("session:")) {
+        const id = file.slice("session:".length);
+        const dir = path.join(this.paths?.agentDir ?? "", "sessions");
+        // Pi session files are named <timestamp>_<session-id>.jsonl; scan only
+        // this profile's agent dir if the ref was an in-memory session id.
+        try {
+          for (const sub of fs.readdirSync(dir, { withFileTypes: true })) {
+            if (!sub.isDirectory()) continue;
+            const subdir = path.join(dir, sub.name);
+            for (const f of fs.readdirSync(subdir)) {
+              if (f.includes(id) && f.endsWith(".jsonl")) file = path.join(subdir, f);
+            }
+          }
+        } catch {
+          // not a file
+        }
+      }
+      if (file !== "session:" && file.endsWith(".jsonl")) {
+        const fromFile = this.searchEntriesForBatch(this.readSessionFileEntries(file), batchId);
+        if (fromFile.found) return fromFile;
+      }
+    }
+    return { found: false, entryId: null, completed: false };
+  }
+
   private reconcileBatchesWithSession(): void {
     const ledger = this.toolkit;
     if (!ledger) return;
@@ -1997,7 +2094,7 @@ export class ProfileRuntime {
     const sessionRef = this.host.sessionRef();
     const active = ledger.listActiveBatches();
     for (const batch of active) {
-      const ev = this.findBatchEvidence(batch.batchId);
+      const ev = this.findBatchEvidence(batch.batchId, batch.piSessionRef);
       if (batch.state === "dispatching") {
         if (ev.found) {
           ledger.markBatchInjected(batch.batchId, sessionRef, now);
@@ -2091,7 +2188,7 @@ export class ProfileRuntime {
     const sessionRef = this.host.sessionRef();
     const active = ledger.listActiveBatches();
     for (const batch of active) {
-      const ev = this.findBatchEvidence(batch.batchId);
+      const ev = this.findBatchEvidence(batch.batchId, batch.piSessionRef);
       if (ev.found) {
         if (batch.state === "dispatching") ledger.markBatchInjected(batch.batchId, sessionRef, now);
         const rows = ledger.listRowsByBatch(batch.batchId);
@@ -2141,7 +2238,7 @@ export class ProfileRuntime {
       if (active.length > 0) {
         for (const batch of active) {
           if (batch.state === "dispatching") {
-            const ev = this.findBatchEvidence(batch.batchId);
+            const ev = this.findBatchEvidence(batch.batchId, batch.piSessionRef);
             if (ev.found) ledger.markBatchInjected(batch.batchId, this.host.sessionRef(), now);
           }
         }
@@ -2215,41 +2312,50 @@ export class ProfileRuntime {
         const chatHold = ledger.getActiveHold("chat", pick.chatRef);
         const mode = ledger.getChatByRef(pick.chatRef)?.mode ?? "addressed";
         const parentCoreId = this.parentCoreMessageId(raw);
-        const openReq = parentCoreId ? ledger.getOpenRequestByMessageId(parentCoreId) : null;
-        const decision = evaluateInbound({
-          sender,
-          chatKind: chat.chatType,
-          chatMode: mode,
-          chatEligible: eligibility.eligible,
-          chatHoldReason: chatHold?.reason ?? null,
-          profilePaused: ledger.paused,
-          profileHoldReason: ledger.profileHoldReason,
-          text: raw.text,
-          isEdited: raw.isEdited,
-          isInfo: raw.isInfo,
-          isDuplicate: false,
-          priorState: row.state,
-          materialEdit: Boolean(row.contentDigest && row.contentDigest !== digest),
-          aged: false,
-          ownAlias: this.profileName,
-          openRequestForParent: openReq
-            ? { requestId: openReq.requestId, state: openReq.state, expiresAtMs: openReq.expiresAt }
-            : null,
-          nowMs: now,
-        });
-        if (decision.state !== "queued") {
+        const parentRef = parentCoreId ? messageRefFromCoreMessageId(this.salt, parentCoreId) : null;
+        // Recheck trust, mode, pause, membership and edits at dispatch, but
+        // preserve the wake reason recorded at ingest (e.g. a reply that
+        // already closed its request stays an addressed wake).
+        if (chatHold || !eligibility.eligible) {
           ledger.updateIncomingFromRecord({
             coreMsgId: raw.id,
-            state: decision.state === "operator_control" ? "ignored" : decision.state,
-            reason: decision.reason,
+            state: "held",
+            reason: chatHold ? `chat_hold:${chatHold.reason}` : "chat_not_eligible",
             senderRef: sender.ref ?? `contact:${raw.fromId}`,
             senderAlias: sender.alias,
             senderRole: sender.role,
             contentDigest: digest,
-            parentRef: parentCoreId ? messageRefFromCoreMessageId(this.salt, parentCoreId) : null,
+            parentRef,
           });
           continue;
         }
+        if (mode === "observe") {
+          ledger.updateIncomingFromRecord({
+            coreMsgId: raw.id,
+            state: "history_only",
+            reason: "mode_observe",
+            senderRef: sender.ref ?? `contact:${raw.fromId}`,
+            senderAlias: sender.alias,
+            senderRole: sender.role,
+            contentDigest: digest,
+            parentRef,
+          });
+          continue;
+        }
+        if (!sender.approved) {
+          ledger.updateIncomingFromRecord({
+            coreMsgId: raw.id,
+            state: "held",
+            reason: "untrusted_sender",
+            senderRef: sender.ref ?? `contact:${raw.fromId}`,
+            senderAlias: sender.alias,
+            senderRole: sender.role,
+            contentDigest: digest,
+            parentRef,
+          });
+          continue;
+        }
+        const addressed = ["dm", "mention", "reply_to_open_request"].includes(row.reason ?? "");
         const itemBytes = Buffer.byteLength(JSON.stringify({ raw, sender }), "utf8");
         if (items.length > 0 && bytes + itemBytes > this.budget.batchMaxBytes) break;
         bytes += itemBytes;
@@ -2258,9 +2364,9 @@ export class ProfileRuntime {
           raw,
           sender,
           digest,
-          reason: decision.reason,
-          addressed: decision.addressed,
-          trigger: decision.trigger,
+          reason: row.reason ?? "queued",
+          addressed,
+          trigger: sender.role === "operator" ? "operator" : "peer",
         });
       }
       if (items.length === 0) return;
@@ -2351,7 +2457,8 @@ export class ProfileRuntime {
       this.evidenceCheckTimer = setTimeout(() => {
         this.evidenceCheckTimer = null;
         if (!this.toolkit) return;
-        const ev = this.findBatchEvidence(batchId);
+        const b = this.toolkit.getBatch(batchId);
+        const ev = this.findBatchEvidence(batchId, b?.piSessionRef ?? null);
         if (ev.found) this.toolkit.markBatchInjected(batchId, this.host.sessionRef(), this.now());
       }, 500);
       this.evidenceCheckTimer.unref?.();
@@ -3385,7 +3492,7 @@ export class ProfileRuntime {
     });
     // Recheck affected groups; all-approved groups become eligible automatically.
     this.eligibilityCache.clear();
-    void this.reconcileAll("trust");
+    await this.reconcileAll("trust");
     return `Trusted ${res.contact.alias} as ${res.contact.role} (${res.contact.ref}), policy revision ${res.revision}.`;
   }
 
@@ -3613,7 +3720,21 @@ export class ProfileRuntime {
           coreState = null;
         }
         const msgRef = messageRefFromCoreMessageId(this.salt, res.msgId);
-        ledger.setOutgoingAccepted(opId, res.msgId, msgRef, coreState, now);
+        ledger.transaction(() => {
+          ledger.setOutgoingAccepted(opId, res.msgId, msgRef, coreState, now);
+          if (row.requestId && !ledger.getRequest(row.requestId)) {
+            ledger.insertRequest({
+              requestId: row.requestId,
+              opId,
+              chatRef: row.chatRef,
+              coreChatId: row.coreChatId,
+              requestMsgId: res.msgId,
+              requestMsgRef: msgRef,
+              createdAt: now,
+              expiresAt: now + this.budget.requestTtlMs,
+            });
+          }
+        });
         if (cached.filePath) cleanupTempFile(cached.filePath);
         this.outboundInputCache.delete(opId);
         return `${evidence}\nRetried; Core accepted as message ${msgRef} (state accepted).`;
@@ -3713,5 +3834,6 @@ function chatRowForRuntime(ledger: Ledger, salt: string, chatRef: string): RawCh
     canSend: true,
     isUnpromoted: false,
     selfInGroup: true,
+    isDeviceChat: false,
   };
 }

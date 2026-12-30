@@ -1165,15 +1165,19 @@ export class Ledger {
   }): void {
     this.transaction(() => {
       for (const r of input.rows) {
-        if (r.state !== "queued" || r.batchId !== null) {
+        const cur = this.getIncoming(r.coreMsgId);
+        if (!cur || cur.state !== "queued" || cur.batchId !== null) {
           throw new DcError("conflict", `incoming ${r.coreMsgId} is no longer queued`);
         }
-        this.db
+        const res = this.db
           .prepare(
             `UPDATE incoming SET state = 'dispatching', batch_id = ?, reason = COALESCE(reason, 'batch'), pi_session_ref = ?
-             WHERE profile_generation = ? AND core_msg_id = ?`,
+             WHERE profile_generation = ? AND core_msg_id = ? AND state = 'queued' AND batch_id IS NULL`,
           )
           .run(input.batchId, input.piSessionRef, this.generation, r.coreMsgId);
+        if (Number(res.changes ?? 0) !== 1) {
+          throw new DcError("conflict", `incoming ${r.coreMsgId} is no longer queued`);
+        }
       }
       this.db
         .prepare(
