@@ -734,6 +734,8 @@ export class ProfileRuntime {
             this.binding = existingBinding;
             this.state = "starting";
             await this.startCoreForInit(existingBinding, null);
+            const dbDirFresh = await this.adapter?.getDatabaseDir();
+            if (dbDirFresh) existingBinding.coreAccountDir = path.basename(path.dirname(dbDirFresh));
             await this.recordBaseline();
             saveBinding(paths, existingBinding);
             this.state = "ready";
@@ -791,6 +793,8 @@ export class ProfileRuntime {
             this.ledgerError = null;
             this.state = "starting";
             await this.startCoreForInit(existingBinding, null);
+            const dbDirFresh2 = await this.adapter?.getDatabaseDir();
+            if (dbDirFresh2) existingBinding.coreAccountDir = path.basename(path.dirname(dbDirFresh2));
             await this.recordBaseline();
             saveBinding(paths, existingBinding);
             this.state = "ready";

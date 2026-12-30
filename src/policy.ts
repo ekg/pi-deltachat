@@ -172,7 +172,7 @@ export function evaluateChatEligibility(
       identityChanges,
     };
   }
-  if (chatKind === "Single" && members.filter((m) => !m.isSelf).length === 0) {
+  if (members.filter((m) => !m.isSelf).length === 0) {
     return {
       eligible: false,
       reason: "no_other_member",

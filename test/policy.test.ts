@@ -291,6 +291,7 @@ test("group eligibility: all-approved groups auto-eligible; unknown/revoked/iden
 
   assert.equal(evaluateChatEligibility("Single", [approvedA], policy).eligible, true);
   assert.equal(evaluateChatEligibility("Single", [selfMember], policy).eligible, false);
+  assert.equal(evaluateChatEligibility("Group", [selfMember], policy).eligible, false);
 });
 
 test("peer loop budgets: per-chat 6, profile 20, rolling window, operator exempt", () => {
