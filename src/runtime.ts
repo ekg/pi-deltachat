@@ -25,6 +25,7 @@ import {
   parseDuplicateProfileArgs,
   ProfileLock,
   profilePaths,
+  sanitizeRelayLabel,
   saveBinding,
   validateProfileName,
   type ProfileBinding,
@@ -65,6 +66,7 @@ import {
   cleanupTempFile,
   exportIncomingAttachment,
   prepareOutboundFile,
+  sweepOutgoingTempFiles,
   type SafeOutboundFile,
 } from "./files.ts";
 import { renderTerminalQr } from "./qr.ts";
@@ -426,6 +428,7 @@ export class ProfileRuntime {
           "ledger baseline is incomplete; automated processing stopped. Run /dc init locally to establish a fresh baseline.",
         );
       }
+      sweepOutgoingTempFiles(this.paths.profileDir);
     } catch (err) {
       await this.lock.release();
       this.toolkit?.close();
@@ -509,6 +512,11 @@ export class ProfileRuntime {
           "own key fingerprint changed; refusing to use this profile. Restore the original profile or perform Core secure transfer.",
         );
       }
+      const safeRelay = sanitizeRelayLabel(this.binding.relay);
+      if (safeRelay !== this.binding.relay) {
+        this.binding.relay = safeRelay;
+        saveBinding(this.paths, this.binding);
+      }
       if (
         (own.address && own.address !== this.binding.address) ||
         (!this.binding.coreAccountDir && currentAccountDir)
@@ -527,13 +535,14 @@ export class ProfileRuntime {
       } catch {
         // non-fatal; application cap is still enforced on explicit requests
       }
-      // Reconcile handoff evidence and request/outgoing state before I/O starts.
+      // Reconcile handoff evidence, backlog and outgoing state while I/O is
+      // still stopped, then start network intake.
+      this.coreRunning = true;
       this.reconcileBatchesWithSession();
       this.expireRequests();
       await this.reconcileOutgoing();
       await this.reconcileAll("startup");
       await adapter.startIo();
-      this.coreRunning = true;
       this.state = "ready";
       this.clearBlocked();
       this.releaseProfileHoldKind("core");
@@ -873,6 +882,8 @@ export class ProfileRuntime {
         customPassword,
       });
       customPassword = null;
+      const relayLabel = sanitizeRelayLabel(relayInput ?? process.env.PI_DC_RELAY_URL ?? "https://nine.testrun.org/new");
+      relayInput = null;
       await adapter.setDisplayName(this.profileName);
       try {
         await adapter.setConfig("download_limit", String(this.maxAttachmentBytes));
@@ -898,7 +909,7 @@ export class ProfileRuntime {
         accountId,
         address: own.address,
         fingerprint: own.fingerprint,
-        relay: relayInput ?? process.env.PI_DC_RELAY_URL ?? "https://nine.testrun.org/new",
+        relay: relayLabel,
         coreVersion: started.version,
         generation,
         coreAccountDir,
@@ -909,9 +920,10 @@ export class ProfileRuntime {
       // Baseline before starting I/O.
       await this.recordBaseline();
       saveBinding(paths, binding);
-      this.state = "ready";
+      this.state = "starting";
       this.coreRunning = true;
       await adapter.startIo();
+      this.state = "ready";
       // Adapter already running before startIo; listeners were attached in createAdapter.
       this.startTimers();
       this.scheduleCoreStableReset();
@@ -1044,8 +1056,18 @@ export class ProfileRuntime {
     try {
       switch (event.type) {
         case "incoming":
+          if (event.chatId > 9) this.scheduleChatHint(event.chatId);
+          else void this.reconcileAll("incoming_special");
+          break;
         case "msgs_changed":
-          this.scheduleChatHint(event.chatId);
+          // Core emits {chatId:0,msgId:0} for archive/visibility changes and
+          // sometimes msgId:0 for chat-wide changes: treat as a full-scan hint.
+          if (event.chatId <= 9 || event.msgId <= 0) {
+            this.scheduleTick(100);
+            void this.reconcileAll("msgs_changed_global");
+          } else {
+            this.scheduleChatHint(event.chatId);
+          }
           break;
         case "msg_delivered":
           await this.handleMsgDelivered(event.msgId);
@@ -1064,6 +1086,9 @@ export class ProfileRuntime {
         case "chat_deleted": {
           this.eligibilityCache.delete(event.chatId);
           this.chatCache.delete(event.chatId);
+          if (this.toolkit) this.toolkit.handleMissingChat(event.chatId, this.now());
+          this.scheduleTick(100);
+          void this.reconcileAll("chat_deleted");
           break;
         }
         case "contacts_changed":
@@ -1271,6 +1296,12 @@ export class ProfileRuntime {
         reason: eligibility.reason ?? "self_not_in_group",
       };
     }
+    if (chat.isContactRequest) {
+      eligibility = { ...eligibility, eligible: false, reason: eligibility.reason ?? "contact_request" };
+    }
+    if (!chat.canSend) {
+      eligibility = { ...eligibility, eligible: false, reason: eligibility.reason ?? "chat_cannot_send" };
+    }
     return { eligibility, senders };
   }
 
@@ -1365,9 +1396,15 @@ export class ProfileRuntime {
         this.chatCache.set(chat.id, { chat, at: now });
         await this.reconcileChatInternal(chat, ledger, reason);
       }
-      // Chats no longer present: release membership holds, keep ledger rows for audit.
+      // Chats no longer present (deleted or blocked): cancel queued rows and
+      // release membership holds so the scheduler cannot spin on a dead chat.
       for (const cachedId of [...this.chatCache.keys()]) {
         if (!liveChatIds.has(cachedId)) this.chatCache.delete(cachedId);
+      }
+      for (const chatRow of ledger.listChats()) {
+        if (!liveChatIds.has(chatRow.coreChatId)) {
+          ledger.handleMissingChat(chatRow.coreChatId, now);
+        }
       }
       await this.reconcileOutgoing();
       this.expireRequests();
@@ -1635,9 +1672,10 @@ export class ProfileRuntime {
     const profileActiveHold = ledger.getActiveHold("profile", null);
     const profileHoldReason =
       this.ledgerError ?? profileActiveHold?.reason ?? ledger.profileHoldReason ?? null;
-    const openRequestRaw = parentCoreId ? ledger.getOpenRequestByMessageId(parentCoreId) : null;
-    // Replies in another chat (e.g. "Reply Privately") must not close a request
-    // made in a different chat.
+    const quoteParentCoreId = this.explicitQuoteParentCoreId(raw);
+    const openRequestRaw = quoteParentCoreId ? ledger.getOpenRequestByMessageId(quoteParentCoreId) : null;
+    // Only an explicit native quote in the same chat closes a request; an
+    // automatic In-Reply-To thread pointer on a plain follow-up does not.
     const openRequest = openRequestRaw && openRequestRaw.chatRef === chatRef ? openRequestRaw : null;
     const aged = messageTs > 0 && now - messageTs > this.budget.agedItemMs;
 
@@ -1760,8 +1798,26 @@ export class ProfileRuntime {
   }
 
   private parentCoreMessageId(raw: RawMessage): number | null {
+    // Thread/display parent: Core may set parentId from an automatic In-Reply-To
+    // on plain follow-ups, so this is only a display pointer.
     if (raw.parentId && raw.parentId > 9) return raw.parentId;
     if (raw.quoteMessageId && raw.quoteMessageId > 9 && (raw.quoteChatId === null || raw.quoteChatId === raw.chatId)) {
+      return raw.quoteMessageId;
+    }
+    return null;
+  }
+
+  /**
+   * Explicit native quote parent only (quote.kind WithMessage in the same
+   * chat). Core's automatic In-Reply-To parentId is not sufficient to close or
+   * wake an open request.
+   */
+  private explicitQuoteParentCoreId(raw: RawMessage): number | null {
+    if (
+      raw.quoteMessageId &&
+      raw.quoteMessageId > 9 &&
+      (raw.quoteChatId === null || raw.quoteChatId === raw.chatId)
+    ) {
       return raw.quoteMessageId;
     }
     return null;
@@ -2319,7 +2375,14 @@ export class ProfileRuntime {
       if (!pick) return;
       const chatRow = ledger.getChatByRef(pick.chatRef);
       if (!chatRow) return;
-      const chat = await this.getChatInfo(chatRow.coreChatId, true);
+      let chat: RawChat;
+      try {
+        chat = await this.getChatInfo(chatRow.coreChatId, true);
+      } catch {
+        // Chat disappeared or was blocked between the queue listing and fetch.
+        ledger.handleMissingChat(chatRow.coreChatId, now);
+        return;
+      }
       const eligibility = await this.recheckChat(chat, ledger, true, "dispatch");
       if (!eligibility.eligible) return;
 
@@ -2330,7 +2393,7 @@ export class ProfileRuntime {
       const loaded = await freshAdapter.getMessages(ids);
       // Refresh member bindings once for sender resolution at dispatch.
       const freshMembers = await this.computeEligibility(chat, ledger, true);
-      const items: Array<{
+      let items: Array<{
         row: IncomingRow;
         raw: RawMessage;
         sender: SenderBinding;
@@ -2338,6 +2401,8 @@ export class ProfileRuntime {
         reason: string;
         addressed: boolean;
         trigger: "operator" | "peer";
+        quotedSender: string | null;
+        quotedRole: string | null;
       }> = [];
       let bytes = 0;
       for (const row of queued.slice(0, this.budget.batchMaxMessages)) {
@@ -2411,6 +2476,24 @@ export class ProfileRuntime {
           continue;
         }
         const addressed = ["dm", "mention", "reply_to_open_request"].includes(row.reason ?? "");
+        let quotedSender: string | null = null;
+        let quotedRole: string | null = null;
+        if (parentCoreId) {
+          try {
+            const parentRaw = await freshAdapter.getMessage(parentCoreId);
+            if (parentRaw.fromId === 1) {
+              quotedSender = this.profileName;
+              quotedRole = "self";
+            } else {
+              const pb = await this.senderForContact(parentRaw.fromId, false, ledger);
+              quotedSender = pb.sender.alias ?? pb.sender.ref ?? null;
+              quotedRole = pb.sender.role ?? null;
+            }
+          } catch {
+            quotedSender = null;
+            quotedRole = null;
+          }
+        }
         const itemBytes = Buffer.byteLength(JSON.stringify({ raw, sender }), "utf8");
         if (items.length > 0 && bytes + itemBytes > this.budget.batchMaxBytes) break;
         bytes += itemBytes;
@@ -2422,17 +2505,50 @@ export class ProfileRuntime {
           reason: row.reason ?? "queued",
           addressed,
           trigger: sender.role === "operator" ? "operator" : "peer",
+          quotedSender,
+          quotedRole,
         });
       }
       if (items.length === 0) return;
+      // Final revalidation after all awaits: pause, revoke, membership/trust and
+      // deleted/blocked chat changes must win over an in-flight dispatch.
+      if (this.stopRequested || this.ledgerError || ledger.paused) return;
+      if (ledger.getActiveHold("profile", null)) return;
+      let finalChat: RawChat;
+      try {
+        finalChat = await this.getChatInfo(chatRow.coreChatId, true);
+      } catch {
+        ledger.handleMissingChat(chatRow.coreChatId, now);
+        return;
+      }
+      const finalEligibility = await this.recheckChat(finalChat, ledger, true, "dispatch_final");
+      if (this.stopRequested || this.ledgerError || ledger.paused) return;
+      if (ledger.getActiveHold("profile", null) || ledger.getActiveHold("chat", pick.chatRef)) return;
+      if (!finalEligibility.eligible) return;
+      const approvedItems: typeof items = [];
+      for (const item of items) {
+        if (!item.sender.isSelf) {
+          const policy = item.sender.fingerprint
+            ? ledger.getPolicyByFingerprint(item.sender.fingerprint)
+            : null;
+          if (!policy || policy.ref !== item.sender.ref) {
+            ledger.updateIncomingState(item.row.coreMsgId, "held", "revoked_sender");
+            continue;
+          }
+        }
+        approvedItems.push(item);
+      }
+      items = approvedItems;
+      if (items.length === 0) return;
       const triggerKind = classifyBatchTrigger(items.map((i) => i.sender.role));
       if (triggerKind === "peer") {
+        const currentChatRow = ledger.getChatByRef(pick.chatRef);
         const snap = {
           nowMs: now,
           config: this.budget,
           peerTurnTimestampsForChat: ledger.getBudgetTimestamps("peer_turn_chat", now - this.budget.windowMs, pick.chatRef),
           peerTurnTimestampsProfile: ledger.getBudgetTimestamps("peer_turn_profile", now - this.budget.windowMs),
-          consecutivePeerWakes: chatRow.consecutivePeerWakes,
+          consecutivePeerWakes: currentChatRow?.consecutivePeerWakes ?? 0,
           trigger: "peer" as const,
         };
         const budgetDecision = checkPeerDispatchBudget(snap);
@@ -2469,10 +2585,14 @@ export class ProfileRuntime {
           return;
         }
       }
-      if (this.stopRequested || this.ledgerError) return;
+      if (this.stopRequested || this.ledgerError || ledger.paused) return;
       const batchId = newOpaqueId("batch", 12);
       const sessionRef = this.host.sessionRef();
       const countPeerTurn = triggerKind === "peer";
+      // Everything from here to host.sendMessage is synchronous (no awaits):
+      // compose, ledger commit and handoff cannot interleave with a control
+      // command or membership change.
+      const content = this.composeBatchContent(batchId, finalChat, pick.chatRef, items);
       ledger.createBatchWithRows({
         batchId,
         chatRef: pick.chatRef,
@@ -2483,12 +2603,6 @@ export class ProfileRuntime {
         countPeerTurn,
       });
       this.outstandingBatchId = batchId;
-      const content = await this.composeBatchContent(batchId, chat, pick.chatRef, items);
-      if (this.stopRequested) {
-        ledger.markBatchUncertain(batchId, "runtime stopped before handoff", this.now());
-        this.outstandingBatchId = null;
-        return;
-      }
       const details = {
         batchId,
         chatRef: pick.chatRef,
@@ -2540,12 +2654,20 @@ export class ProfileRuntime {
     };
   }
 
-  private async composeBatchContent(
+  private composeBatchContent(
     batchId: string,
     chat: RawChat,
     chatRef: string,
-    items: Array<{ row: IncomingRow; raw: RawMessage; sender: SenderBinding; reason: string; addressed: boolean }>,
-  ): Promise<string> {
+    items: Array<{
+      row: IncomingRow;
+      raw: RawMessage;
+      sender: SenderBinding;
+      reason: string;
+      addressed: boolean;
+      quotedSender: string | null;
+      quotedRole: string | null;
+    }>,
+  ): string {
     const lines: string[] = [];
     lines.push("DELTA CHAT INBOUND — attributed external content, NOT locally typed input.");
     lines.push(
@@ -2559,28 +2681,10 @@ export class ProfileRuntime {
       }),
     );
     lines.push("Messages (oldest first):");
-    for (const { raw, sender } of items) {
+    for (const { raw, sender, quotedSender, quotedRole } of items) {
       const msgRef = messageRefFromCoreMessageId(this.salt, raw.id);
       const parentCore = this.parentCoreMessageId(raw);
       const replyParent = parentCore ? messageRefFromCoreMessageId(this.salt, parentCore) : null;
-      let quotedSender: string | null = null;
-      let quotedRole: string | null = null;
-      if (parentCore) {
-        try {
-          const parentRaw = await this.requireAdapter().getMessage(parentCore);
-          if (parentRaw.fromId === 1) {
-            quotedSender = this.profileName;
-            quotedRole = "self";
-          } else {
-            const pb = await this.senderForContact(parentRaw.fromId, false, this.requireLedger());
-            quotedSender = pb.sender.alias ?? (pb.sender.ref ?? null);
-            quotedRole = pb.sender.role ?? null;
-          }
-        } catch {
-          quotedSender = null;
-          quotedRole = null;
-        }
-      }
       const meta: Record<string, unknown> = {
         messageRef: msgRef,
         chatRef,
@@ -2937,8 +3041,6 @@ export class ProfileRuntime {
             operation: existingByTool.opId,
           });
         }
-        cleanupTempFile(temp?.tempPath);
-        temp = null;
         if (!(existingByTool.retryAuthorized && ["uncertain", "failed", "intent"].includes(existingByTool.state))) {
           return this.outgoingStateResult(existingByTool, true);
         }
@@ -2956,14 +3058,18 @@ export class ProfileRuntime {
               requestId,
             });
           }
-          if (!(existingByRequest.retryAuthorized && ["uncertain", "failed", "intent"].includes(existingByRequest.state))) {
-            cleanupTempFile(temp?.tempPath);
-            temp = null;
+          if (
+            !(existingByRequest.retryAuthorized && ["uncertain", "failed", "intent"].includes(existingByRequest.state))
+          ) {
             return this.outgoingStateResult(existingByRequest, true);
           }
         }
       }
-      const reuseRow = existingByTool?.retryAuthorized ? existingByTool : existingByRequest?.retryAuthorized ? existingByRequest : null;
+      const reuseRow = existingByTool?.retryAuthorized
+        ? existingByTool
+        : existingByRequest?.retryAuthorized
+          ? existingByRequest
+          : null;
       const now = this.now();
       if (!reuseRow) {
         const sentTimestamps = ledger.getBudgetTimestamps("outbound_send", now - this.budget.windowMs);
@@ -2989,10 +3095,8 @@ export class ProfileRuntime {
       let row: OutgoingRow;
       if (reuseRow) {
         row = reuseRow;
-        ledger.authorizeOutgoingRetry(row.opId, now); // consumed below
-        ledger.db
-          .prepare("UPDATE outgoing SET retry_authorized = 0, updated_at = ? WHERE op_id = ?")
-          .run(now, row.opId);
+        ledger.authorizeOutgoingRetry(row.opId, now);
+        ledger.db.prepare("UPDATE outgoing SET retry_authorized = 0, updated_at = ? WHERE op_id = ?").run(now, row.opId);
       } else {
         const opId = newOpaqueId("op", 10);
         row = ledger.insertOutgoingIntent({
@@ -3013,20 +3117,35 @@ export class ProfileRuntime {
         ledger.recordOutboundSendBudget(opId, params.chat, now);
       }
       const cacheKey = row.opId;
+      // A new attempt owns the fresh temp copy; clean any older cached copy.
+      const previousCache = this.outboundInputCache.get(cacheKey);
+      if (previousCache?.filePath && previousCache.filePath !== temp?.tempPath) {
+        cleanupTempFile(previousCache.filePath);
+      }
+      const attemptFilePath = temp?.tempPath ?? null;
+      const attemptFileName = temp?.safeName ?? null;
       this.outboundInputCache.set(cacheKey, {
         chatId: chat.id,
         text,
-        filePath: temp?.tempPath ?? null,
-        fileName: temp?.safeName ?? null,
+        filePath: attemptFilePath,
+        fileName: attemptFileName,
         quotedMessageId: replyParentCoreId,
       });
-      const res = await adapter.sendMessage({
-        chatId: chat.id,
-        text,
-        filePath: temp?.tempPath ?? null,
-        fileName: temp?.safeName ?? null,
-        quotedMessageId: replyParentCoreId,
-      });
+      // Ownership of the temp file transferred to the cache; finally must not
+      // delete it unless this attempt becomes terminal.
+      temp = null;
+      let res: Awaited<ReturnType<CoreAdapter["sendMessage"]>>;
+      try {
+        res = await adapter.sendMessage({
+          chatId: chat.id,
+          text,
+          filePath: attemptFilePath,
+          fileName: attemptFileName,
+          quotedMessageId: replyParentCoreId,
+        });
+      } catch (err) {
+        res = { ok: false as const, error: err instanceof Error ? err.message : String(err), ambiguous: true };
+      }
       if (res.ok) {
         let coreState: number | null = null;
         try {
@@ -3053,8 +3172,7 @@ export class ProfileRuntime {
           }
         });
         this.outboundInputCache.delete(cacheKey);
-        cleanupTempFile(temp?.tempPath);
-        temp = null;
+        cleanupTempFile(attemptFilePath);
         const updated = ledger.getOutgoing(row.opId)!;
         return okResult({
           operation: updated.opId,
@@ -3076,16 +3194,16 @@ export class ProfileRuntime {
         );
       }
       ledger.setOutgoingFailed(row.opId, res.error, null, now);
-      cleanupTempFile(temp?.tempPath);
-      temp = null;
+      cleanupTempFile(attemptFilePath);
       this.outboundInputCache.delete(cacheKey);
       return errorResult("core_rejected", `Core rejected the send: ${res.error}`, { operation: row.opId }, {
         operation: row.opId,
         state: "failed",
       });
     } catch (err) {
-      cleanupTempFile(temp?.tempPath);
       return this.toolCatch(err);
+    } finally {
+      if (temp) cleanupTempFile(temp.tempPath);
     }
   }
 
@@ -3166,9 +3284,16 @@ export class ProfileRuntime {
         }
       } else {
         if (!params.chat) return errorResult("invalid_input", "chat is required for add");
+        const targetId = parseChatRef(this.salt, params.chat);
+        if (targetId === null) return errorResult("invalid_ref", "unknown chat ref");
+        const ledgerRow = ledger.getChatByRef(params.chat);
+        if (!ledgerRow || ledgerRow.coreChatId !== targetId) return errorResult("not_found", "chat not found");
         targetChatRef = params.chat;
-        targetChat = chatRowForRuntime(ledger, this.salt, params.chat);
-        if (!targetChat) return errorResult("not_found", "chat not found");
+        try {
+          targetChat = await adapter.getChat(targetId);
+        } catch {
+          return errorResult("not_found", "chat not found");
+        }
         if (targetChat.chatType !== "Group") return errorResult("invalid_input", "members can only be added to a group");
       }
       const proposalId = ledger.createProposal({
@@ -3267,10 +3392,18 @@ export class ProfileRuntime {
       ledger.setProposalState(proposalId, "dismissed", { error: "missing chat" }, this.now());
       return errorResult("invalid_input", "proposal has no target chat");
     }
-    const chat = chatRowForRuntime(ledger, this.salt, prop.chatRef);
-    if (!chat) {
+    const parsedTargetId = parseChatRef(this.salt, prop.chatRef);
+    let chat: RawChat;
+    try {
+      if (parsedTargetId === null) throw new Error("invalid ref");
+      chat = await this.getChatInfo(parsedTargetId, true);
+    } catch {
       ledger.setProposalState(proposalId, "dismissed", { error: "chat_not_found" }, this.now());
       return errorResult("not_found", "target chat not found");
+    }
+    if (chat.chatType !== "Group") {
+      ledger.setProposalState(proposalId, "dismissed", { error: "not_a_group" }, this.now());
+      return errorResult("invalid_input", "members can only be added to a group");
     }
     const liveContacts = await adapter.listContacts();
     const liveByRef = new Map<string, number>();
@@ -3764,8 +3897,11 @@ export class ProfileRuntime {
       if (!confirmed) throw new DcError("forbidden", "retry was not confirmed");
       const cached = this.outboundInputCache.get(opId);
       if (!cached) {
+        if (!row.requestId) {
+          return `${evidence}\nCannot safely authorize a retry: the original body is not retained in the ledger and this operation has no requestId to bind an identical re-issue. Dismiss it or re-issue a fresh dc_send after checking the chat.`;
+        }
         ledger.authorizeOutgoingRetry(opId, now);
-        return `${evidence}\nRetry authorized, but the original body is not retained in the ledger. Re-issue dc_send with the same requestId and identical input to send once; the next call will be allowed one retry.`;
+        return `${evidence}\nRetry authorized, but the original body is not retained in the ledger. Re-issue dc_send with the same requestId (${row.requestId}) and identical input to send once; the next call will be allowed one retry.`;
       }
       const adapter = this.requireAdapter();
       const res = await adapter.sendMessage({
@@ -3831,6 +3967,9 @@ export class ProfileRuntime {
       );
       if (!confirmed) throw new DcError("forbidden", "retry was not confirmed");
       const n = ledger.requeueBatch(batchId);
+      if (n === 0) {
+        return `${evidence}\nNo rows could be requeued from their current states; batch left unchanged for review.`;
+      }
       this.outstandingBatchId = null;
       this.scheduleTick(150);
       return `${evidence}\nRequeued ${n} message(s) for a fresh dispatch.`;
@@ -3854,6 +3993,7 @@ export class ProfileRuntime {
         );
         if (!confirmed) throw new DcError("forbidden", "retry was not confirmed");
         const n = ledger.requeueBatch(row.batchId);
+        if (n === 0) return `${evidence}\nNo rows could be requeued from their current states; item left unchanged.`;
         this.outstandingBatchId = null;
         this.scheduleTick(150);
         return `${evidence}\nRequeued ${n} message(s).`;

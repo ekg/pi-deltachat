@@ -640,8 +640,11 @@ export class CoreAdapter {
         }
         if (!/^https?:\/\//i.test(relayUrl)) relayUrl = `https://${relayUrl}`;
         const url = new URL(relayUrl);
-        if (url.protocol !== "https:" && url.protocol !== "http:") {
-          throw new DcError("invalid_input", "chatmail relay must be an https URL");
+        if (url.protocol !== "https:" && !(url.protocol === "http:" && process.env.PI_DC_ALLOW_INSECURE_HTTP === "1")) {
+          throw new DcError(
+            "invalid_input",
+            "chatmail relay must be an https URL (set PI_DC_ALLOW_INSECURE_HTTP=1 only for explicit local development)",
+          );
         }
         // Use the relay's documented /new account endpoint and configure
         // explicit working ports (993 SSL / 587 STARTTLS). This mirrors what

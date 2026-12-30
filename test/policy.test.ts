@@ -189,10 +189,10 @@ test("operator control DM is intercepted only from authenticated operator", () =
     evaluateInbound(baseInput({ chatKind: "Group", sender: op, text: "/dc pause" })).state,
     "history_only",
   );
-  // Saved/old/duplicate: editing is not a wake/source.
+  // Edited control is not applied and is held for review, never a wake/control.
   assert.equal(
     evaluateInbound(baseInput({ chatKind: "Single", sender: op, text: "/dc pause", isEdited: true })).state,
-    "ignored",
+    "held",
   );
 });
 
@@ -224,7 +224,13 @@ test("edits are never wake sources; material edits to pending work are held", ()
   assert.equal(ed.state, "held");
   assert.equal(ed.state === "held" ? ed.reason : "", "edited_pending");
   assert.equal(evaluateInbound(baseInput({ isEdited: true, priorState: "injected", materialEdit: true })).state, "ignored");
-  assert.equal(evaluateInbound(baseInput({ isEdited: true })).state, "ignored");
+  assert.equal(evaluateInbound(baseInput({ isEdited: true })).state, "held");
+  assert.equal(
+    evaluateInbound(baseInput({ isEdited: true })).state === "held"
+      ? (evaluateInbound(baseInput({ isEdited: true })) as { reason?: string }).reason
+      : null,
+    "edited_unseen",
+  );
 });
 
 test("self, duplicate and info messages are ignored", () => {

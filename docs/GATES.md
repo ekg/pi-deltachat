@@ -45,17 +45,19 @@ timings), `docs/probes/identity.md`, `docs/probes/messages.md`,
 
 ## Honest summary
 
-- **Live, reproduced on this host:** `scripts/live-acceptance.mjs` — real
+- **Live, reproduced on this host:** `scripts/live-acceptance.mjs` — 54 PASS /
+  0 FAIL / 2 NOTE checks (latest post-review run `2026-12-30T22:44Z`, 71.7 s): real
   relay/Core/Delta Chat messages, real Pi RPC sessions and tool execution, two
-  named agent profiles plus an observing third agent and a stock-Core phone
+  working agent profiles plus an observing third agent and a stock-Core phone
   stand-in, deterministic mock model, disposable profiles. See
   `docs/live-acceptance-result.json` for exact checks and timings.
 - **Live Core/Pi probes:** `probes/message-probe.mjs` (25 PASS / 0 FAIL / 1
   UNTESTED) and `probes/identity-probe.mjs` (offline 15 PASS / 0 FAIL / 1 SKIP;
   live 22 PASS / 0 FAIL through ID-22, optional third-account phase not
   asserted).
-- **Deterministic CI:** `npm test` (policy, ledger, files, refs, profile locks,
-  runtime with fake Core/Pi; no relay, no model calls).
+- **Deterministic CI:** `npm test` — 63 tests, 63 pass, 0 fail (policy,
+  ledger, files, refs, profile locks, runtime with fake Core/Pi; no relay, no
+  model calls).
 - **Not yet witnessed by a human and therefore not claimed passed:** physical
   Android Delta Chat phone walkthrough, two physical hosts with no shared
   filesystem/VPN, host reboot with agent-comms/hub absent, real (paid) model

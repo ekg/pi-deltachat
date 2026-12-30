@@ -980,15 +980,29 @@ export class Ledger {
     ).map((r) => this.mapIncoming(r));
   }
 
+  private pendingWhere(): string {
+    return `(state IN ('queued','held','dispatching','uncertain') OR (state = 'injected' AND turn_completed_at IS NULL))`;
+  }
+
   listPendingRows(limit = 100): IncomingRow[] {
     return (
       this.db
-        .prepare(
-          `SELECT * FROM incoming WHERE state IN ('queued','held','dispatching','injected','uncertain')
-           ORDER BY observed_at ASC, core_msg_id ASC LIMIT ?`,
-        )
+        .prepare(`SELECT * FROM incoming WHERE ${this.pendingWhere()} ORDER BY observed_at ASC, core_msg_id ASC LIMIT ?`)
         .all(limit) as Array<Record<string, unknown>>
     ).map((r) => this.mapIncoming(r));
+  }
+
+  /** Cancel queued rows and release membership holds for a deleted/blocked chat. */
+  handleMissingChat(coreChatId: number, now: number): { cancelled: number; chatRef: string | null } {
+    const chat = this.getChatByCoreId(coreChatId);
+    if (!chat) return { cancelled: 0, chatRef: null };
+    const res = this.db
+      .prepare(
+        "UPDATE incoming SET state = 'ignored', reason = 'chat_unavailable', batch_id = NULL WHERE chat_ref = ? AND state = 'queued'",
+      )
+      .run(chat.chatRef);
+    this.releaseHolds({ scope: "chat", chatRef: chat.chatRef, kinds: ["membership"], now });
+    return { cancelled: Number(res.changes ?? 0), chatRef: chat.chatRef };
   }
 
   listRowsByState(states: IncomingState[], limit = 200): IncomingRow[] {
@@ -1069,10 +1083,7 @@ export class Ledger {
 
   countPendingByChat(chatRef: string): number {
     const r = this.db
-      .prepare(
-        `SELECT COUNT(*) AS n FROM incoming WHERE chat_ref = ?
-         AND state IN ('queued','held','dispatching','injected','uncertain')`,
-      )
+      .prepare(`SELECT COUNT(*) AS n FROM incoming WHERE chat_ref = ? AND ${this.pendingWhere()}`)
       .get(chatRef) as { n: number };
     return r.n;
   }
@@ -1117,18 +1128,20 @@ export class Ledger {
       const rows = this.listRowsByBatch(batchId);
       let n = 0;
       for (const r of rows) {
-        if (r.state === "dispatching" || r.state === "uncertain") {
+        if (r.state === "dispatching" || r.state === "uncertain" || r.state === "injected") {
           const res = this.db
             .prepare(
-              "UPDATE incoming SET state = 'queued', reason = 'operator_retry', batch_id = NULL, injected_at = NULL, turn_completed_at = NULL WHERE profile_generation = ? AND core_msg_id = ?",
+              "UPDATE incoming SET state = 'queued', reason = 'operator_retry', batch_id = NULL, injected_at = NULL, turn_completed_at = NULL WHERE profile_generation = ? AND core_msg_id = ? AND state IN ('dispatching','uncertain','injected')",
             )
             .run(this.generation, r.coreMsgId);
           n += Number(res.changes ?? 0);
         }
       }
-      this.db
-        .prepare("UPDATE batches SET state = 'dismissed', error = 'operator_retry_superseded', completed_at = ? WHERE batch_id = ?")
-        .run(Date.now(), batchId);
+      if (n > 0) {
+        this.db
+          .prepare("UPDATE batches SET state = 'dismissed', error = 'operator_retry_superseded', completed_at = ? WHERE batch_id = ?")
+          .run(Date.now(), batchId);
+      }
       return n;
     });
   }
@@ -1246,9 +1259,11 @@ export class Ledger {
       this.db
         .prepare("UPDATE batches SET state = 'uncertain', error = ?, completed_at = COALESCE(completed_at, ?) WHERE batch_id = ?")
         .run(reason, now, batchId);
+      // Include rows already observed as injected: if the batch as a whole is
+      // uncertain, explicit local retry/dismiss must be able to address them.
       this.db
         .prepare(
-          "UPDATE incoming SET state = 'uncertain', reason = ? WHERE batch_id = ? AND state = 'dispatching'",
+          "UPDATE incoming SET state = 'uncertain', reason = ? WHERE batch_id = ? AND state IN ('dispatching','injected')",
         )
         .run(reason, batchId);
     });

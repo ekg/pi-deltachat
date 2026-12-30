@@ -52,6 +52,7 @@ Theory wakes on the leading address, can call `dc_send` with a leading `@lean` a
 | [`docs/GATES.md`](docs/GATES.md) | §11 release gate matrix with PASS/FAIL/UNTESTED and simulated vs live vs manual evidence |
 | [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) | Measured idle RSS, child count, CPU, startup and restart scan times for 1 and 10 profiles |
 | [`docs/PACKAGING.md`](docs/PACKAGING.md) | Packed-artifact clean install, persistent RPC and TUI checks |
+| [`docs/REVIEW.md`](docs/REVIEW.md) | Independent static review findings and resolution status |
 | [`docs/CUTOVER.md`](docs/CUTOVER.md) | Fleet inventory, F9–F13 findings, replacement map, rollout/rollback plan and blockers |
 | [`docs/live-acceptance-result.json`](docs/live-acceptance-result.json) | Machine-readable live acceptance result with timings |
 | [`docs/probes/`](docs/probes/) | Identity and message boundary probes; [`docs/research/`](docs/research/) Pi/Core source notes |
@@ -82,7 +83,7 @@ phone test.
   symlinks rejected.
 - One OS-backed abstract-socket lock per profile; a second live owner exits the
   messaging path with a clear error; crash releases the lock.
-- Core spawns under `umask 077` and owns keys, transport, contacts, messages,
+- Core is spawned under `umask 077` and owns keys, transport, contacts, messages,
   attachments, group state and SMTP retries. The ledger keeps references,
   processing facts and digests — not a second archive of message bodies.
 - Peer and operator trust is local and key-bound (OpenPGP fingerprint from the

@@ -119,6 +119,8 @@ test("vertical slice: group mention wakes, tool reply quotes, native reply close
       fromId: 10,
       text: "Counterexample: without finiteness Lemma 3 fails.",
       parentId: h.core.sent[0]!.msgId,
+      quoteMessageId: h.core.sent[0]!.msgId,
+      quoteChatId: 100,
       timestampMs: 1_100_000,
     });
     await h.rt.reconcileAll("test");
@@ -138,6 +140,8 @@ test("vertical slice: group mention wakes, tool reply quotes, native reply close
       fromId: 10,
       text: "one more note",
       parentId: h.core.sent[0]!.msgId,
+      quoteMessageId: h.core.sent[0]!.msgId,
+      quoteChatId: 100,
       timestampMs: 1_100_100,
     });
     await h.rt.reconcileAll("test");
@@ -620,6 +624,8 @@ test("requests expire after TTL and late replies do not wake in addressed mode",
       fromId: 10,
       text: "too late",
       parentId: sentMsgId,
+      quoteMessageId: sentMsgId,
+      quoteChatId: 100,
       timestampMs: 2_000_000,
     });
     await h.rt.reconcileAll("test");
@@ -777,6 +783,181 @@ test("restart reconciles dispatching batches from prior session file evidence, o
     assert.match(h.ledger.getBatch(batch2)?.error ?? "", /without session evidence/);
     const pending = await h.rt.command("pending");
     assert.match(pending, new RegExp(`b:${batch2}`));
+  } finally {
+    h.cleanup();
+  }
+});
+
+
+test("automatic In-Reply-To parentId on a plain follow-up does not close or wake an open request", async () => {
+  const h = makeRuntimeHarness();
+  try {
+    groupChat(h);
+    await h.rt.reconcileAll("test");
+    const chatRef = chatRefOf(h, 100);
+    const sent = await h.rt.toolSend({ chat: chatRef, text: "question", requestId: "quote-1" }, "call-q1");
+    assert.equal(sent.isError, undefined, sent.content[0]!.text);
+    const requestMsgId = h.core.sent[0]!.msgId;
+    // Core auto-sets parentId on a plain follow-up; no explicit quote exists.
+    const plain = h.core.addMessage({
+      chatId: 100,
+      fromId: 10,
+      text: "unrelated plain follow-up",
+      parentId: requestMsgId,
+      timestampMs: 1_100_000,
+    });
+    await h.rt.reconcileAll("test");
+    h.advance(25);
+    await tick(h.rt);
+    assert.equal(h.ledger.getIncoming(plain.id)?.state, "history_only");
+    assert.equal(h.ledger.getRequest("quote-1")?.state, "open");
+    assert.equal(h.host.sentMessages.length, 0);
+    // An explicit native quote in the same chat is a qualifying answer.
+    const quoted = h.core.addMessage({
+      chatId: 100,
+      fromId: 10,
+      text: "actual answer",
+      parentId: requestMsgId,
+      quoteMessageId: requestMsgId,
+      quoteChatId: 100,
+      timestampMs: 1_100_100,
+    });
+    await h.rt.reconcileAll("test");
+    assert.equal(h.ledger.getIncoming(quoted.id)?.reason, "reply_to_open_request");
+    assert.equal(h.ledger.getRequest("quote-1")?.state, "answered");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("edit observed before first scan is held for review and retryable; deleted chat queues are cancelled", async () => {
+  const h = makeRuntimeHarness();
+  try {
+    groupChat(h);
+    await h.rt.reconcileAll("test");
+    const edited = h.core.addMessage({
+      chatId: 100,
+      fromId: 10,
+      text: "@theory edited before first observation",
+      isEdited: true,
+      timestampMs: 1_000_100,
+    });
+    await h.rt.reconcileAll("test");
+    assert.equal(h.ledger.getIncoming(edited.id)?.state, "held");
+    assert.equal(h.ledger.getIncoming(edited.id)?.reason, "edited_unseen");
+    h.advance(25);
+    await tick(h.rt);
+    assert.equal(h.host.sentMessages.length, 0);
+    h.host.confirms.push(true);
+    const retried = await h.rt.command(`resolve in:${edited.id} retry`);
+    assert.match(retried, /Requeued/);
+    h.advance(25);
+    await tick(h.rt);
+    assert.equal(h.host.sentMessages.length, 1);
+    h.rt.onAgentSettled();
+    // Deleted chat with a queued row must not wedge the scheduler for other chats.
+    dmChat(h, 101, 10, "Lean DM");
+    await h.rt.reconcileAll("test");
+    const chatRef100 = chatRefOf(h, 100);
+    h.core.addMessage({ chatId: 100, fromId: 10, text: "@theory queued then deleted", timestampMs: 1_000_300 });
+    h.core.addMessage({ chatId: 101, fromId: 10, text: "other chat message", timestampMs: 1_000_301 });
+    await h.rt.reconcileAll("test");
+    // Delete chat 100 between ingest and dispatch.
+    h.core.chats.delete(100);
+    h.core.messageIdsByChat.delete(100);
+    await h.rt.reconcileAll("test");
+    assert.equal(
+      [...h.ledger.listRowsByState(["ignored"])].some((r) => r.reason === "chat_unavailable"),
+      true,
+    );
+    h.advance(25);
+    await tick(h.rt);
+    const last = h.host.sentMessages[h.host.sentMessages.length - 1]!.message as { details: { chatRef: string } };
+    assert.equal(last.details.chatRef, chatRefOf(h, 101));
+    assert.notEqual(last.details.chatRef, chatRef100);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("uncertain batch retry via /dc resolve requeues injected rows; file retry keeps attachment and cleans temp", async () => {
+  const h = makeRuntimeHarness();
+  try {
+    dmChat(h, 100, 10, "peer");
+    await h.rt.reconcileAll("test");
+    const chatRef = chatRefOf(h, 100);
+    fs.writeFileSync(path.join(h.workspace, "dc-exchange", "retry.txt"), "retry payload");
+    h.core.nextSendError = { error: "timeout waiting for Core", ambiguous: true };
+    const uncertain = await h.rt.toolSend({ chat: chatRef, file: "retry.txt", text: "retry file" }, "file-retry-1");
+    assert.equal(uncertain.isError, true);
+    const up = JSON.parse(uncertain.content[0]!.text);
+    assert.equal(up.error.code, "uncertain_operation");
+    const outgoingDir = path.join(h.root, "agent", "deltachat", "theory", "outgoing");
+    assert.equal(fs.readdirSync(outgoingDir).length, 1);
+    // Explicit retry with retained input must still send the file content.
+    h.host.confirms.push(true);
+    const retry = await h.rt.command(`resolve op:${up.operation} retry`);
+    assert.match(retry, /Retried; Core accepted/);
+    const sent = h.core.sent[h.core.sent.length - 1]!;
+    assert.equal(sent.fileName, "retry.txt");
+    assert.equal(h.core.files.get(String(sent.msgId)), "retry payload");
+    assert.equal(fs.readdirSync(outgoingDir).length, 0);
+    // Conflicting duplicate with a file cleans its temporary copy.
+    const conflict = await h.rt.toolSend({ chat: chatRef, file: "retry.txt", text: "different" }, "file-retry-1");
+    assert.equal(JSON.parse(conflict.content[0]!.text).error.code, "conflict");
+    assert.equal(fs.readdirSync(outgoingDir).length, 0);
+    // An uncertain batch whose row was already injected can be retried explicitly.
+    h.host.autoPersist = false;
+    h.core.addMessage({ chatId: 100, fromId: 10, text: "uncertain batch row", timestampMs: 1_000_200 });
+    await h.rt.reconcileAll("test");
+    h.advance(25);
+    await tick(h.rt);
+    const batchId = (h.host.sentMessages[0]!.message as { details: { batchId: string } }).details.batchId;
+    const row = [...h.ledger.listRowsByBatch(batchId)][0]!;
+    h.ledger.markBatchInjected(batchId, "session:test-1", h.now());
+    h.ledger.markBatchUncertain(batchId, "handoff evidence lost", h.now());
+    assert.equal(h.ledger.getIncoming(row.coreMsgId)?.state, "uncertain");
+    h.host.confirms.push(true);
+    const batchRetry = await h.rt.command(`resolve b:${batchId} retry`);
+    assert.match(batchRetry, /Requeued 1 message/);
+    assert.equal(h.ledger.getIncoming(row.coreMsgId)?.state, "queued");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("dc_group add succeeds with operator approval and reports actual members", async () => {
+  const h = makeRuntimeHarness();
+  try {
+    await h.rt.reconcileAll("test");
+    const c = h.core.addContact({ contactId: 13, fingerprint: "C".repeat(40), displayName: "carol", address: "carol@relay.test", alias: "carol" });
+    h.ledger.approveContact({
+      ref: c.ref,
+      fingerprint: c.fingerprint,
+      alias: "carol",
+      role: "peer",
+      coreContactId: 13,
+      address: c.address,
+      displayName: c.displayName,
+      authName: c.displayName,
+      now: 2000,
+    });
+    const leanRef = contactRefFromFingerprint("A".repeat(40));
+    h.rt.onBeforeAgentStart({ messageType: "user", batchId: null });
+    h.host.confirms.push(true);
+    const created = JSON.parse(
+      (await h.rt.toolGroup({ action: "create", name: "AddTest", contacts: [leanRef] }, "ga-1")).content[0]!.text,
+    );
+    assert.equal(created.state, "executed");
+    h.host.confirms.push(true);
+    const added = await h.rt.toolGroup({ action: "add", chat: created.chat.ref, contacts: [c.ref] }, "ga-2");
+    assert.equal(added.isError, undefined, added.content[0]!.text);
+    const payload = JSON.parse(added.content[0]!.text);
+    assert.equal(payload.state, "executed");
+    assert.equal(payload.members.length, 1);
+    assert.equal(payload.members[0].ok, true);
+    assert.equal(payload.activation.eligible, true);
+    assert.ok(payload.chat.participantRefs.includes(c.ref));
   } finally {
     h.cleanup();
   }

@@ -26,7 +26,7 @@ The packed artifact is separate from a repo checkout with `-e`:
 | Component | Version / value |
 | --- | --- |
 | Host | `ulivo`, Linux `6.8.0-90-generic` x64 |
-| Repo state | git HEAD `b7f758f6240847e93deef97fa90b8ba2e54eb29b` plus uncommitted working-tree changes; `npm pack` packs the working tree |
+| Repo state | working tree after review fixes (commit `57b4c2a` plus the post-review fixes and final docs); `npm pack` packs the working tree |
 | Node.js | `v25.4.0` |
 | npm | `11.13.0` |
 | Pi | `1.12.0` (managed install at `/home/bot/.pi/agent/install/releases/1.12.0`) |
@@ -34,7 +34,7 @@ The packed artifact is separate from a repo checkout with `-e`:
 | Delta Chat Core RPC server | `2.73.0` (`PINNED_CORE_VERSION = "v2.73.0"`) |
 | `@deltachat/jsonrpc-client` | `2.73.0` (exact dependency) |
 | `@deltachat/stdio-rpc-server` | `2.73.0` (exact dependency) |
-| `qrcode-terminal` | `0.12.0` (`^0.12.0`) |
+| `qrcode-terminal` | `0.12.0` (exact dependency) |
 | TypeScript / `@types/node` | `5.9.3` / `25.0.3` |
 | tmux | `3.4` (`/usr/bin/tmux`) |
 | Chatmail relay | `https://nine.testrun.org/new` (default in `profile.ts`/`adapter.ts` and used for `/dc init`) |
@@ -54,8 +54,8 @@ npm run pack:check          # npm pack --dry-run
 Observed on the verification host:
 
 - `npm run typecheck`: PASS (no diagnostics)
-- `npm test`: PASS, 56 tests / 56 pass / 0 fail
-- `npm run pack:check`: PASS, 31 files before this document was added; 32 files with `docs/PACKAGING.md` present (per the verification run below)
+- `npm test`: PASS, 63 tests / 63 pass / 0 fail
+- `npm run pack:check`: PASS, 33 files in the final verification run (includes `docs/PACKAGING.md`, `docs/REVIEW.md`, probes and scripts)
 
 ### Pack
 
@@ -206,7 +206,7 @@ Rerun the script to measure the hash of the current tree.
 | PASS | clean agent settings records packed package | `["npm:pi-deltachat@file:.../pi-deltachat-0.1.0.tgz"]` |
 | PASS | installed package is `pi-deltachat@0.1.0` under the agent dir | `<tmp>/agent/npm/node_modules/pi-deltachat/package.json` |
 | PASS | packed install includes pinned Core binary | `<tmp>/agent/npm/node_modules/@deltachat/stdio-rpc-server-linux-x64/deltachat-rpc-server` |
-| PASS | installed files match the packed tarball byte-for-byte | 32 files identical (sha256 per file) |
+| PASS | installed files match the packed tarball byte-for-byte | 33 files identical (sha256 per file) |
 
 ### No `--dc-profile`: installed extension is inert
 

@@ -173,3 +173,15 @@ test("OS lock is released when its owner process is killed (crash release)", asy
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("relay labels strip credentials, query strings and DCLOGIN tokens", async () => {
+  // sanitizeRelayLabel is exported from src/profile.ts; use dynamic import for CJS-free test.
+  const { sanitizeRelayLabel } = await import("../src/profile.ts");
+  assert.equal(sanitizeRelayLabel("DCLOGIN:user@example.org:secret"), "dclogin");
+  assert.equal(sanitizeRelayLabel("dcaccount:https://nine.testrun.org/new"), "https://nine.testrun.org/new");
+  assert.equal(sanitizeRelayLabel("https://user:pass@nine.testrun.org/new?token=abc#frag"), "https://nine.testrun.org/new");
+  assert.equal(sanitizeRelayLabel("nine.testrun.org"), "nine.testrun.org");
+  assert.equal(sanitizeRelayLabel("custom"), "custom");
+  assert.equal(sanitizeRelayLabel(null), "https://nine.testrun.org/new");
+  assert.equal(sanitizeRelayLabel("user:secret@relay.example"), "relay.example");
+});

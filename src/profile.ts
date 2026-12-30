@@ -46,6 +46,26 @@ export function resolveAgentDir(): string {
     : path.join(os.homedir(), ".pi", "agent");
 }
 
+
+/** Reduce a provisioning input to a non-secret relay label for binding/status. */
+export function sanitizeRelayLabel(value: string | null | undefined): string {
+  if (!value) return "https://nine.testrun.org/new";
+  let s = value.trim();
+  if (/^dclogin:/i.test(s)) return "dclogin";
+  if (/^dcaccount:/i.test(s)) s = s.slice("DCACCOUNT:".length).trim();
+  if (s === "custom") return "custom";
+  if (/^https?:\/\//i.test(s)) {
+    try {
+      const u = new URL(s);
+      // Drop userinfo, query and fragment (possible tokens/credentials).
+      return `${u.protocol}//${u.host}${u.pathname}`;
+    } catch {
+      return "relay";
+    }
+  }
+  return s.replace(/[A-Za-z0-9._%+-]+:[^@/\s]+@/g, "").replace(/[?#].*$/, "");
+}
+
 export function validateProfileName(name: string): void {
   if (!PROFILE_NAME_RE.test(name)) {
     throw new DcError(

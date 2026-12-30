@@ -245,6 +245,10 @@ export function evaluateInbound(input: InboundDecisionInput): InboundDecision {
     if (input.priorState && priorIsPendingForEdit(input.priorState) && input.materialEdit) {
       return { state: "held", reason: "edited_pending" };
     }
+    // A message first observed in edited form is not yet known to us; never
+    // lose it silently and never treat an edit as an automatic wake. Hold for
+    // explicit local review instead.
+    if (!input.priorState) return { state: "held", reason: "edited_unseen" };
     return { state: "ignored", reason: "edit" };
   }
 

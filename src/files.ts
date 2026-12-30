@@ -290,3 +290,33 @@ export function exportIncomingAttachment(input: {
     }
   }
 }
+
+/** Remove stale owner-only outgoing temp copies left by an interrupted process. */
+export function sweepOutgoingTempFiles(stateDir: string): number {
+  const dir = path.join(stateDir, "outgoing");
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(dir);
+  } catch {
+    return 0;
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) return 0;
+  let removed = 0;
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      const p = path.join(dir, name);
+      try {
+        const fst = fs.lstatSync(p);
+        if (fst.isFile()) {
+          fs.unlinkSync(p);
+          removed++;
+        }
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return removed;
+}

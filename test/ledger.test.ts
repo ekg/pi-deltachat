@@ -442,3 +442,58 @@ test("symlink ledger is rejected", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("completed injected rows stop being pending; uncertain injected batches can be requeued", () => {
+  const t = tempLedger();
+  try {
+    const chatRef = chatRefFromCoreChatId(t.salt, 10);
+    t.ledger.upsertChat({ chatRef, coreChatId: 10, generation: t.generation, name: "Plateau", chatType: "Group", now: 1 });
+    t.ledger.insertIncomingIfNew(rowInput(t.ledger, t.generation, chatRef, 21));
+    t.ledger.createBatchWithRows({
+      batchId: "b-inj",
+      chatRef,
+      rows: t.ledger.listQueuedForChat(chatRef),
+      triggerKind: "peer",
+      piSessionRef: "sess",
+      now: 10,
+      countPeerTurn: true,
+    });
+    t.ledger.markBatchInjected("b-inj", "sess", 20);
+    assert.equal(t.ledger.countPendingByChat(chatRef), 1);
+    assert.equal(t.ledger.listPendingRows().length, 1);
+    t.ledger.markBatchTurnComplete("b-inj", 30, false);
+    assert.equal(t.ledger.countPendingByChat(chatRef), 0);
+    assert.equal(t.ledger.listPendingRows().length, 0);
+    // Injected row of an uncertain batch becomes uncertain and can be requeued.
+    t.ledger.insertIncomingIfNew(rowInput(t.ledger, t.generation, chatRef, 22));
+    t.ledger.createBatchWithRows({
+      batchId: "b-inj2",
+      chatRef,
+      rows: t.ledger.listQueuedForChat(chatRef),
+      triggerKind: "peer",
+      piSessionRef: "sess",
+      now: 40,
+      countPeerTurn: true,
+    });
+    t.ledger.markBatchInjected("b-inj2", "sess", 50);
+    t.ledger.markBatchUncertain("b-inj2", "evidence lost", 60);
+    assert.equal(t.ledger.getIncoming(22)?.state, "uncertain");
+    assert.equal(t.ledger.getBatch("b-inj2")?.state, "uncertain");
+    assert.equal(t.ledger.requeueBatch("b-inj2"), 1);
+    assert.equal(t.ledger.getIncoming(22)?.state, "queued");
+    // Requeue with no eligible rows leaves the batch unchanged.
+    assert.equal(t.ledger.requeueBatch("b-inj2"), 0);
+    assert.equal(t.ledger.getBatch("b-inj2")?.state, "dismissed");
+    // Deleted/blocked chat cancels queued rows and releases membership holds.
+    const hold = t.ledger.setHold({ scope: "chat", chatRef, kind: "membership", reason: "x", now: 70 });
+    assert.ok(hold.holdId);
+    const miss = t.ledger.handleMissingChat(10, 80);
+    assert.equal(miss.cancelled, 1);
+    assert.equal(t.ledger.getIncoming(22)?.state, "ignored");
+    assert.equal(t.ledger.getIncoming(22)?.reason, "chat_unavailable");
+    assert.equal(t.ledger.getActiveHold("chat", chatRef), null);
+  } finally {
+    t.ledger.close();
+    fs.rmSync(t.dir, { recursive: true, force: true });
+  }
+});
