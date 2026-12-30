@@ -1,0 +1,56 @@
+{
+  "name": "pi-deltachat",
+  "version": "0.1.0",
+  "description": "Persistent named Pi agents over Delta Chat",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "deltachat",
+    "pi-extension"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/extension.ts"
+    ]
+  },
+  "exports": {
+    ".": "./src/extension.ts",
+    "./core": "./src/core/adapter.ts",
+    "./policy": "./src/policy.ts",
+    "./ledger": "./src/ledger.ts"
+  },
+  "files": [
+    "src",
+    "docs",
+    "probes",
+    "scripts",
+    "README.md",
+    "COMPATIBILITY.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test test/*.test.ts",
+    "probe": "node probes/identity-probe.mjs",
+    "pack:check": "npm pack --dry-run"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@deltachat/jsonrpc-client": "2.73.0",
+    "@deltachat/stdio-rpc-server": "2.73.0",
+    "qrcode-terminal": "^0.12.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@types/node": "25.0.3",
+    "typescript": "5.9.3"
+  }
+}
