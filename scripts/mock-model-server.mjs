@@ -173,6 +173,7 @@ function decide(body) {
   const isTheoryReply = role === "theory" && /counterexample|lemma 3 fails/i.test(text);
   const isLeanTask = role === "lean" && text.startsWith("@lean");
   const isOperatorDm = senderAlias === "erik" && senderRole === "operator";
+  const isSendFile = role === "theory" && text.includes("send fixture file");
 
   const conclusionText =
     "Conclusion: the weakest assumption is finiteness. Without it the counterexample invalidates Lemma 3; please add finiteness as an explicit hypothesis.";
@@ -252,6 +253,12 @@ function decide(body) {
   }
 
   // First step for a new inbound batch.
+  if (isSendFile) {
+    return {
+      content: "",
+      toolCalls: [toolCall("dc_send", { chat: chatRef, text: "Fixture file attached.", file: "note.txt" })],
+    };
+  }
   if (isTheoryIdentify) {
     return { content: "", toolCalls: [toolCall("read", { path: "proof.md" })] };
   }

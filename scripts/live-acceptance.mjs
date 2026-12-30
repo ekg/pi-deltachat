@@ -2,9 +2,9 @@
 /**
  * Live acceptance demonstration (separately invoked; NOT part of default CI).
  *
- * It provisions disposable chatmail profiles on a real relay, runs two Pi
- * agents (theory on asserted "host A" directory/workspace, lean on "host B"),
- * and drives Erik from a third stock Core profile (phone stand-in). The Pi
+ * It provisions disposable chatmail profiles on a real relay, runs three Pi
+ * agents (theory in hostA dir, lean in hostB dir, observer in hostC dir),
+ * and drives Erik from a fourth stock Core profile (phone stand-in). The Pi
  * model is a deterministic local OpenAI-compatible mock server
  * (scripts/mock-model-server.mjs): real Pi turns, real tools, real Delta Chat
  * messages over the relay, no paid model calls.
@@ -518,11 +518,14 @@ async function main() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dc-live-"));
   const wsTheory = path.join(root, "hostA", "workspace");
   const wsLean = path.join(root, "hostB", "workspace");
+  const wsObserver = path.join(root, "hostC", "workspace");
   const agentTheory = path.join(root, "hostA", "agent");
   const agentLean = path.join(root, "hostB", "agent");
+  const agentObserver = path.join(root, "hostC", "agent");
   const phoneCore = path.join(root, "phone", "core");
   fs.mkdirSync(wsTheory, { recursive: true });
   fs.mkdirSync(wsLean, { recursive: true });
+  fs.mkdirSync(wsObserver, { recursive: true });
   fs.mkdirSync(path.dirname(phoneCore), { recursive: true });
   fs.writeFileSync(
     path.join(wsTheory, "proof.md"),
@@ -535,31 +538,39 @@ async function main() {
 
   const theoryMock = new MockServer("theory", 18181, path.join(root, "mock-theory.jsonl"));
   const leanMock = new MockServer("lean", 18182, path.join(root, "mock-lean.jsonl"));
+  const observerMock = new MockServer("observer", 18183, path.join(root, "mock-observer.jsonl"));
   let phone = null;
   let theory = null;
   let lean = null;
+  let observer = null;
   let theoryCorePid = null;
   let leanCorePid = null;
   const timings = {};
   try {
-    await Promise.all([theoryMock.start(), leanMock.start()]);
+    await Promise.all([theoryMock.start(), leanMock.start(), observerMock.start()]);
     phone = new Phone(phoneCore, RELAY);
     theory = new PiAgent({ name: "theory", agentDir: agentTheory, workspace: wsTheory, profile: "theory", mockPort: 18181 });
     lean = new PiAgent({ name: "lean", agentDir: agentLean, workspace: wsLean, profile: "lean", mockPort: 18182 });
+    observer = new PiAgent({ name: "observer", agentDir: agentObserver, workspace: wsObserver, profile: "observer", mockPort: 18183 });
 
     timings.initStart = Date.now();
-    await theory.start();
-    await lean.start();
+    await Promise.all([theory.start(), lean.start(), observer.start()]);
     await phone.start();
-    const [initTheory, initLean] = await Promise.all([
+    const [initTheory, initLean, initObserver] = await Promise.all([
       theory.prompt("/dc init", 180000),
       lean.prompt("/dc init", 180000),
+      observer.prompt("/dc init", 180000),
     ]);
     timings.initMs = Date.now() - timings.initStart;
     check("theory /dc init in live relay", /Profile "theory" initialized/.test(getNotifyText(initTheory)), getNotifyText(initTheory).split("\n")[0]);
     check("lean /dc init in live relay", /Profile "lean" initialized/.test(getNotifyText(initLean)), getNotifyText(initLean).split("\n")[0]);
     check("theory identity resolves", /fingerprint: [0-9A-F ]+/.test(getNotifyText(initTheory)));
     check("lean identity resolves", /fingerprint: [0-9A-F ]+/.test(getNotifyText(initLean)));
+    check("observer /dc init in live relay", /Profile "observer" initialized/.test(getNotifyText(initObserver)), getNotifyText(initObserver).split("\n")[0]);
+    const pairObserverSelf = await observer.prompt("/dc pair", 30000);
+    const observerQr = extractQr(getNotifyText(pairObserverSelf));
+    const fpObserver = parseQrFingerprint(observerQr);
+    check("observer identity resolves", Boolean(fpObserver));
     theoryCorePid = pidFromFile(path.join(agentTheory, "deltachat", "theory", "core.pid"));
     leanCorePid = pidFromFile(path.join(agentLean, "deltachat", "lean", "core.pid"));
     check("one Core child per profile", isPidAlive(theoryCorePid) && isPidAlive(leanCorePid), `theory=${theoryCorePid} lean=${leanCorePid}`);
@@ -632,10 +643,35 @@ async function main() {
       "lean approve theory peer",
       1000,
     );
+    // Introduce the third observing agent to both agents and to Erik.
+    const theoryQr3 = extractQr(getNotifyText(await theory.prompt("/dc pair", 30000)));
+    const observerPairTheory = await observer.prompt(`/dc pair ${theoryQr3}`, 90000);
+    check("observer pairs with theory via invite", /Paired with .*contact ref ct_/.test(getNotifyText(observerPairTheory)));
+    const leanQr2 = extractQr(getNotifyText(await lean.prompt("/dc pair", 30000)));
+    const observerPairLean = await observer.prompt(`/dc pair ${leanQr2}`, 90000);
+    check("observer pairs with lean via invite", /Paired with .*contact ref ct_/.test(getNotifyText(observerPairLean)));
+    const phoneJoinObserver = await phone.joinQr(observerQr, fpObserver);
+    check("phone SecureJoin observer contact key matches QR fingerprint", phoneJoinObserver.binding.fingerprint === fpObserver);
+    await sleep(1500);
+    await commandRetry(observer, `/dc trust ${contactRefFromFingerprint(phone.fingerprint)} operator erik`, /Trusted erik as operator/, 60000, "observer trusts Erik operator");
+    await commandRetry(observer, `/dc trust ${contactRefFromFingerprint(fpTheory)} peer theory`, /Trusted theory as peer/, 60000, "observer trusts theory peer");
+    await commandRetry(observer, `/dc trust ${contactRefFromFingerprint(fpLean)} peer lean`, /Trusted lean as peer/, 60000, "observer trusts lean peer");
+    await waitFor(
+      () => commandRetry(theory, `/dc trust ${contactRefFromFingerprint(fpObserver)} peer observer`, /Trusted observer as peer/, 15000, "theory trusts observer peer").then(() => true).catch(() => false),
+      30000,
+      "theory approve observer peer",
+      1000,
+    );
+    await waitFor(
+      () => commandRetry(lean, `/dc trust ${contactRefFromFingerprint(fpObserver)} peer observer`, /Trusted observer as peer/, 15000, "lean trusts observer peer").then(() => true).catch(() => false),
+      30000,
+      "lean approve observer peer",
+      1000,
+    );
     check("pairwise approvals local and persistent", true);
 
     // Create Plateau on the phone and send the operator task as first message.
-    const groupChatId = await phone.createGroupWith("Plateau", [fpTheory, fpLean]);
+    const groupChatId = await phone.createGroupWith("Plateau", [fpTheory, fpLean, fpObserver]);
     const taskText = "@theory identify the weakest assumption in the latest proof. Ask @lean to check it and report back.";
     timings.taskSentAt = Date.now();
     await phone.send(groupChatId, taskText);
@@ -658,7 +694,16 @@ async function main() {
       "lean sees Plateau eligible",
       1500,
     );
-    check("new all-trusted group from phone works without config edit", true);
+    await waitFor(
+      async () => {
+        const res = await observer.prompt("/dc chats", 15000);
+        return /Plateau.*eligible=yes/.test(getNotifyText(res));
+      },
+      90000,
+      "observer sees Plateau eligible",
+      1500,
+    );
+    check("new all-trusted group from phone works without config edit (3 approved identities)", true);
 
     const requestMsg = await phone.waitForMessage(
       groupChatId,
@@ -693,11 +738,14 @@ async function main() {
     const agentMessages = groupMessages.filter(
       (m) => m.sender.fingerprint === fpTheory || m.sender.fingerprint === fpLean,
     );
+    const agentMessagesWithoutObserver = agentMessages.filter((m) => m.sender.fingerprint !== fpObserver);
     check(
       "no automatic broadcast of private local responses or extra turns",
-      agentMessages.length === 3,
-      `agent messages=${agentMessages.length} (${agentMessages.map((m) => m.raw.text.slice(0, 20)).join(" | ")})`,
+      agentMessagesWithoutObserver.length === 3,
+      `agent messages=${agentMessagesWithoutObserver.length} (${agentMessagesWithoutObserver.map((m) => m.raw.text.slice(0, 20)).join(" | ")})`,
     );
+    const observerCalls = observerMock.requests().filter((r) => r.kind === "decide").length;
+    check("third trusted agent observing the group spent zero model tokens", observerCalls === 0, `observer model calls=${observerCalls}`);
     // Ledger evidence: request answered, batches turn_complete, no uncertainty.
     const reqRows = ledgerRows(agentTheory, "theory", "SELECT request_id, state, answer_ref, answered_at FROM requests");
     check("theory ledger recorded open request answered", reqRows.length === 1 && reqRows[0].state === "answered" && Boolean(reqRows[0].answer_ref), JSON.stringify(reqRows[0]));
@@ -889,10 +937,25 @@ async function main() {
       "fresh group task after resume",
     );
     check("fresh message after resume wakes normally", theoryMock.requests().filter((r) => r.kind === "decide").length > theoryModelBeforeFresh);
+    // Small file round-trip through dc_send's workspace exchange validation.
+    fs.writeFileSync(path.join(wsTheory, "dc-exchange", "note.txt"), "hello exchange file\n");
+    await phone.send(groupChatId, "@theory send fixture file");
+    const fileMsg = await phone.waitForMessage(
+      groupChatId,
+      (m) => m.sender.fingerprint === fpTheory && m.raw.text.includes("Fixture file attached.") && m.raw.fileName === "note.txt",
+      90000,
+      "theory file attachment in group",
+    );
+    check(
+      "small file round-tripped from dc-exchange through Core to phone",
+      fileMsg.raw.fileName === "note.txt" && fileMsg.raw.fileBytes > 0 && fileMsg.raw.downloadState === "Done",
+      `name=${fileMsg.raw.fileName} bytes=${fileMsg.raw.fileBytes} state=${fileMsg.raw.downloadState}`,
+    );
 
     // ---- Stop both agents; phone retains chats; no background Pi service remains.
     await theory.stopGraceful();
     await lean.stopGraceful();
+    await observer.stopGraceful();
     await sleep(1500);
     check("theory Core child stopped", !isPidAlive(theoryCorePid));
     check("lean Core child stopped", !isPidAlive(pidFromFile(path.join(agentLean, "deltachat", "lean", "core.pid"))) || !fs.existsSync(path.join(agentLean, "deltachat", "lean", "core.pid")));
@@ -933,7 +996,7 @@ async function main() {
       jsonrpc: "2.73.0",
       pi: "1.12.0",
       model: "deterministic local mock OpenAI-compatible server (real Pi tool loop; no paid model calls)",
-      topology: "single host, separate directories/workspaces/processes for host A, host B and phone stand-in; not two physical hosts or an Android device",
+      topology: "single host, separate directories/workspaces/processes for hostA theory, hostB lean, hostC observer and phone stand-in; not two physical hosts or an Android device",
       results: RESULTS,
       metrics: METRICS.live,
     };
@@ -943,6 +1006,7 @@ async function main() {
     try {
       theoryMock.stop();
       leanMock.stop();
+      observerMock.stop();
     } catch {
       // ignore
     }
@@ -953,6 +1017,11 @@ async function main() {
     }
     try {
       await lean?.stopGraceful(5000);
+    } catch {
+      // ignore
+    }
+    try {
+      await observer?.stopGraceful(5000);
     } catch {
       // ignore
     }

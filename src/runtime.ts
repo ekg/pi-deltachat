@@ -194,6 +194,7 @@ export class ProfileRuntime {
   private nowFn: () => number;
   private budget: BudgetConfig;
   private reconcileMs: number;
+  private maxAttachmentBytes: number;
 
   private paths: ProfilePaths | null = null;
   private binding: ProfileBinding | null = null;
@@ -230,6 +231,7 @@ export class ProfileRuntime {
   private outstandingBatchId: string | null = null;
   private activeRun: { batchId: string | null; localUser: boolean; operatorAuthorized: boolean } | null = null;
   private currentEvidenceBatchId: string | null = null;
+  private observedInjectedBatches = new Set<string>();
   private outboundInputCache = new Map<
     string,
     {
@@ -258,6 +260,9 @@ export class ProfileRuntime {
       ...(opts.budget ?? {}),
     };
     this.reconcileMs = opts.reconcileMs ?? (Number(process.env.PI_DC_RECONCILE_MS) || 15000);
+    const envMaxAttachment = Number(process.env.PI_DC_MAX_ATTACHMENT_BYTES);
+    this.maxAttachmentBytes =
+      Number.isFinite(envMaxAttachment) && envMaxAttachment > 0 ? Math.trunc(envMaxAttachment) : LIMITS.maxAttachmentBytes;
     let workspace = "";
     try {
       workspace = canonicalWorkspace(this.host.cwd());
@@ -486,6 +491,14 @@ export class ProfileRuntime {
       if (migrationError) {
         throw new DcError("core_unavailable", `Core reported a profile migration error: ${migrationError}`);
       }
+      const currentDbDir = await adapter.getDatabaseDir();
+      const currentAccountDir = currentDbDir ? path.basename(path.dirname(currentDbDir)) : null;
+      if (this.binding.coreAccountDir && currentAccountDir && this.binding.coreAccountDir !== currentAccountDir) {
+        throw new DcError(
+          "ledger_error",
+          "Core account database was replaced or restored (account directory changed); automated processing stopped. Run /dc init locally to establish a fresh baseline.",
+        );
+      }
       const own = await adapter.getOwnIdentity(this.profileName);
       if (!own.fingerprint) {
         throw new DcError("core_unavailable", "could not resolve own key fingerprint; refusing to enable dispatch");
@@ -496,16 +509,20 @@ export class ProfileRuntime {
           "own key fingerprint changed; refusing to use this profile. Restore the original profile or perform Core secure transfer.",
         );
       }
-      if (own.address && own.address !== this.binding.address) {
-        this.binding.address = own.address;
+      if (
+        (own.address && own.address !== this.binding.address) ||
+        (!this.binding.coreAccountDir && currentAccountDir)
+      ) {
+        if (own.address) this.binding.address = own.address;
         this.binding.fingerprint = own.fingerprint;
+        if (!this.binding.coreAccountDir && currentAccountDir) this.binding.coreAccountDir = currentAccountDir;
         saveBinding(this.paths, this.binding);
       }
       // Keep Core automatic downloads within the same application attachment cap.
       try {
         const limit = await adapter.getConfig("download_limit");
-        if (limit !== String(LIMITS.maxAttachmentBytes)) {
-          await adapter.setConfig("download_limit", String(LIMITS.maxAttachmentBytes));
+        if (limit !== String(this.maxAttachmentBytes)) {
+          await adapter.setConfig("download_limit", String(this.maxAttachmentBytes));
         }
       } catch {
         // non-fatal; application cap is still enforced on explicit requests
@@ -541,7 +558,8 @@ export class ProfileRuntime {
       if (
         dcErr.code === "forbidden" ||
         dcErr.code === "core_version_unsupported" ||
-        dcErr.code === "invalid_profile"
+        dcErr.code === "invalid_profile" ||
+        dcErr.code === "ledger_error"
       ) {
         // Fail closed permanently until operator intervention.
         this.setBlocked(dcErr);
@@ -664,6 +682,9 @@ export class ProfileRuntime {
     this.outstandingBatchId = null;
     this.eligibilityCache.clear();
     this.chatCache.clear();
+    for (const cached of this.outboundInputCache.values()) {
+      if (cached.filePath) cleanupTempFile(cached.filePath);
+    }
     this.outboundInputCache.clear();
   }
 
@@ -850,7 +871,7 @@ export class ProfileRuntime {
       customPassword = null;
       await adapter.setDisplayName(this.profileName);
       try {
-        await adapter.setConfig("download_limit", String(LIMITS.maxAttachmentBytes));
+        await adapter.setConfig("download_limit", String(this.maxAttachmentBytes));
       } catch {
         // non-fatal; enforced on explicit requests and incomplete handling
       }
@@ -859,6 +880,8 @@ export class ProfileRuntime {
         await adapter.stop();
         throw new DcError("core_unavailable", "provisioning succeeded but own key fingerprint could not be resolved; refusing to bind");
       }
+      const dbDir = await adapter.getDatabaseDir();
+      const coreAccountDir = dbDir ? path.basename(path.dirname(dbDir)) : undefined;
       // Create ledger first, then binding with same generation.
       const generation = newOpaqueId("gen", 12);
       const opened = openLedger(paths.ledgerFile, this.profileName, generation);
@@ -874,6 +897,7 @@ export class ProfileRuntime {
         relay: relayInput ?? process.env.PI_DC_RELAY_URL ?? "https://nine.testrun.org/new",
         coreVersion: started.version,
         generation,
+        coreAccountDir,
         now: this.now(),
       });
       this.binding = binding;
@@ -894,9 +918,9 @@ export class ProfileRuntime {
     } catch (err) {
       const dcErr = toDcError(err);
       if (isFeedbackLedgerError(err)) this.markLedgerFailure(err);
-      if (!this.binding) {
-        // Brand-new init failed before binding: stop child and release owner
-        // lock, but never delete Core keys or an existing Core account.
+      if (this.state !== "ready") {
+        // Failed init: stop any Core child and release the owner lock so no
+        // background process remains. Never delete Core keys or accounts.
         try {
           await this.adapter?.stop();
         } catch {
@@ -905,6 +929,7 @@ export class ProfileRuntime {
         this.adapter = null;
         this.adapterUnsub?.();
         this.adapterUnsub = null;
+        const hadBinding = this.binding !== null;
         try {
           this.toolkit?.close();
         } catch {
@@ -912,8 +937,14 @@ export class ProfileRuntime {
         }
         this.toolkit = null;
         this.coreRunning = false;
-        this.state = "uninitialized";
         await this.lock.release().catch(() => {});
+        if (hadBinding) {
+          // Keep the binding; next /dc init/start can rebaseline with local confirmation.
+          this.state = "starting";
+          this.blocked = new DcError("ledger_error", "initialization was interrupted before completion; run /dc init locally to establish a fresh baseline");
+        } else {
+          this.state = "uninitialized";
+        }
       }
       throw dcErr;
     } finally {
@@ -1537,7 +1568,7 @@ export class ProfileRuntime {
       let reason = "incomplete_download";
       if (raw.downloadState === "Failure") reason = "download_failed";
       else if (raw.downloadState === "Undecipherable") reason = "download_undecipherable";
-      else if (raw.downloadState === "Available" && raw.fileBytes > LIMITS.maxAttachmentBytes) {
+      else if (raw.downloadState === "Available" && raw.fileBytes > this.maxAttachmentBytes) {
         reason = "attachment_too_large";
       } else if (raw.downloadState === "Available") {
         // Ask Core to download, but do not block the scan or classify yet.
@@ -1600,7 +1631,10 @@ export class ProfileRuntime {
     const profileActiveHold = ledger.getActiveHold("profile", null);
     const profileHoldReason =
       this.ledgerError ?? profileActiveHold?.reason ?? ledger.profileHoldReason ?? null;
-    const openRequest = parentCoreId ? ledger.getOpenRequestByMessageId(parentCoreId) : null;
+    const openRequestRaw = parentCoreId ? ledger.getOpenRequestByMessageId(parentCoreId) : null;
+    // Replies in another chat (e.g. "Reply Privately") must not close a request
+    // made in a different chat.
+    const openRequest = openRequestRaw && openRequestRaw.chatRef === chatRef ? openRequestRaw : null;
     const aged = messageTs > 0 && now - messageTs > this.budget.agedItemMs;
 
     // Existing terminal row: edits/duplicates are not wake sources.
@@ -2098,14 +2132,20 @@ export class ProfileRuntime {
       if (batch.state === "dispatching") {
         if (ev.found) {
           ledger.markBatchInjected(batch.batchId, sessionRef, now);
-          if (ev.completed) {
-            const rows = ledger.listRowsByBatch(batch.batchId);
-            const addressed = rows.some((r) =>
-              ["dm", "mention", "reply_to_open_request"].includes(r.reason ?? ""),
-            );
-            const answered = ledger.hasOutgoingForBatchInChat(batch.batchId, batch.chatRef);
-            ledger.markBatchTurnComplete(batch.batchId, now, addressed && !answered);
-          }
+          const rows = ledger.listRowsByBatch(batch.batchId);
+          const addressed = rows.some((r) =>
+            ["dm", "mention", "reply_to_open_request"].includes(r.reason ?? ""),
+          );
+          const answered = ledger.hasOutgoingForBatchInChat(batch.batchId, batch.chatRef);
+          // Positive handoff evidence: do not replay. If turn completion was
+          // not observed in the transcript, record that explicitly and flag
+          // any addressed turn for local inspection instead of blocking forever.
+          ledger.markBatchTurnComplete(
+            batch.batchId,
+            now,
+            addressed && !answered,
+            ev.completed ? undefined : "restart: handoff evidence found; turn completion not observed",
+          );
         } else {
           ledger.markBatchUncertain(
             batch.batchId,
@@ -2115,14 +2155,19 @@ export class ProfileRuntime {
           this.outstandingBatchId = null;
         }
       } else if (batch.state === "injected") {
-        if (ev.found && ev.completed) {
+        if (ev.found) {
           const rows = ledger.listRowsByBatch(batch.batchId);
           const addressed = rows.some((r) =>
             ["dm", "mention", "reply_to_open_request"].includes(r.reason ?? ""),
           );
           const answered = ledger.hasOutgoingForBatchInChat(batch.batchId, batch.chatRef);
-          ledger.markBatchTurnComplete(batch.batchId, now, addressed && !answered);
-        } else if (!ev.found) {
+          ledger.markBatchTurnComplete(
+            batch.batchId,
+            now,
+            addressed && !answered,
+            ev.completed ? undefined : "restart: injected evidence found; turn completion not observed",
+          );
+        } else {
           ledger.markBatchUncertain(
             batch.batchId,
             "restart found injected batch without session evidence",
@@ -2155,6 +2200,7 @@ export class ProfileRuntime {
         operatorAuth = rows.some((r) => r.senderRole === "operator");
         ledger.markBatchInjected(input.batchId, this.host.sessionRef(), this.now());
       }
+      this.observedInjectedBatches.add(input.batchId);
       this.activeRun = { batchId: input.batchId, localUser: false, operatorAuthorized: operatorAuth };
       this.currentEvidenceBatchId = input.batchId;
       return;
@@ -2175,6 +2221,7 @@ export class ProfileRuntime {
       (message.details as { batchId?: string } | undefined)?.batchId
     ) {
       const batchId = (message.details as { batchId: string }).batchId;
+      this.observedInjectedBatches.add(batchId);
       this.currentEvidenceBatchId = batchId;
       this.toolkit.markBatchInjected(batchId, this.host.sessionRef(), this.now());
       if (this.outstandingBatchId === null) this.outstandingBatchId = batchId;
@@ -2188,7 +2235,10 @@ export class ProfileRuntime {
     const sessionRef = this.host.sessionRef();
     const active = ledger.listActiveBatches();
     for (const batch of active) {
-      const ev = this.findBatchEvidence(batch.batchId, batch.piSessionRef);
+      const evRaw = this.findBatchEvidence(batch.batchId, batch.piSessionRef);
+      const ev = evRaw.found || this.observedInjectedBatches.has(batch.batchId)
+        ? { ...evRaw, found: true }
+        : evRaw;
       if (ev.found) {
         if (batch.state === "dispatching") ledger.markBatchInjected(batch.batchId, sessionRef, now);
         const rows = ledger.listRowsByBatch(batch.batchId);
@@ -2218,6 +2268,7 @@ export class ProfileRuntime {
     }
     this.outstandingBatchId = null;
     this.currentEvidenceBatchId = null;
+    this.observedInjectedBatches.clear();
     this.activeRun = null;
     this.scheduleTick(150);
   }
@@ -2507,19 +2558,23 @@ export class ProfileRuntime {
     for (const { raw, sender } of items) {
       const msgRef = messageRefFromCoreMessageId(this.salt, raw.id);
       const parentCore = this.parentCoreMessageId(raw);
-      let replyParent: string | null = parentCore ? messageRefFromCoreMessageId(this.salt, parentCore) : null;
+      const replyParent = parentCore ? messageRefFromCoreMessageId(this.salt, parentCore) : null;
       let quotedSender: string | null = null;
+      let quotedRole: string | null = null;
       if (parentCore) {
         try {
           const parentRaw = await this.requireAdapter().getMessage(parentCore);
           if (parentRaw.fromId === 1) {
             quotedSender = this.profileName;
+            quotedRole = "self";
           } else {
             const pb = await this.senderForContact(parentRaw.fromId, false, this.requireLedger());
             quotedSender = pb.sender.alias ?? (pb.sender.ref ?? null);
+            quotedRole = pb.sender.role ?? null;
           }
         } catch {
           quotedSender = null;
+          quotedRole = null;
         }
       }
       const meta: Record<string, unknown> = {
@@ -2535,6 +2590,7 @@ export class ProfileRuntime {
         time: new Date(raw.timestampMs || raw.receivedTimestampMs || this.now()).toISOString(),
         replyParent,
         ...(quotedSender ? { replyParentSender: quotedSender } : {}),
+        ...(quotedRole ? { replyParentRole: quotedRole } : {}),
         ...(raw.fileName || raw.file ? { file: { name: raw.fileName, mime: raw.fileMime, bytes: raw.fileBytes } } : {}),
       };
       lines.push("--- message ---");
@@ -2681,7 +2737,7 @@ export class ProfileRuntime {
           incomingDir: this.paths!.incomingDir,
           messageRef: msgRef,
           fileName: raw.fileName,
-          maxBytes: LIMITS.maxAttachmentBytes,
+          maxBytes: this.maxAttachmentBytes,
         });
         return okResult({
           chat: params.chat,
@@ -2858,7 +2914,7 @@ export class ProfileRuntime {
           exchangeDir: this.paths!.exchangeDir,
           relativePath: params.file,
           stateDir: this.paths!.profileDir,
-          maxBytes: LIMITS.maxAttachmentBytes,
+          maxBytes: this.maxAttachmentBytes,
         });
       }
       const digestInput = {
@@ -3689,6 +3745,9 @@ export class ProfileRuntime {
       const evidence = `Outgoing ${row.opId}: chat=${row.chatRef} state=${row.state} requestId=${row.requestId ?? "-"} coreMsgId=${row.coreMsgId ?? "-"} digest=${row.inputDigest.slice(0, 16)} error=${row.error ?? "-"}`;
       if (action === "dismiss") {
         ledger.dismissOutgoing(opId, now);
+        const cachedDismiss = this.outboundInputCache.get(opId);
+        if (cachedDismiss?.filePath) cleanupTempFile(cachedDismiss.filePath);
+        this.outboundInputCache.delete(opId);
         return `${evidence}\nDismissed; no further action will be taken.`;
       }
       if (!["uncertain", "failed", "intent"].includes(row.state)) {

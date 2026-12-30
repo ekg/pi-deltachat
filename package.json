@@ -26,14 +26,16 @@
     "probes",
     "scripts",
     "README.md",
-    "COMPATIBILITY.md",
     "LICENSE"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc --noEmit",
     "test": "node --test test/*.test.ts",
-    "probe": "node probes/identity-probe.mjs",
+    "test:live": "node scripts/live-acceptance.mjs",
+    "perf": "node scripts/perf-measure.mjs",
+    "probe:identity": "node probes/identity-probe.mjs",
+    "probe:messages": "node probes/message-probe.mjs",
     "pack:check": "npm pack --dry-run"
   },
   "engines": {
@@ -42,7 +44,7 @@
   "dependencies": {
     "@deltachat/jsonrpc-client": "2.73.0",
     "@deltachat/stdio-rpc-server": "2.73.0",
-    "qrcode-terminal": "^0.12.0"
+    "qrcode-terminal": "0.12.0"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

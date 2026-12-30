@@ -35,6 +35,7 @@ const KEEP_DIR = process.env.DC_PROBE_KEEP === "1";
 const ACCOUNT_QR = `dcaccount:https://${RELAY}/new`;
 const WAIT_MS = 120000;
 const POLL_MS = 500;
+const CONFIGURE_MS = 150000;
 
 // ---------------------------------------------------------------- redaction
 
@@ -151,6 +152,19 @@ async function waitFor(fn, label, ms = WAIT_MS) {
     await new Promise((r) => setTimeout(r, POLL_MS));
   }
   throw new Error(`timeout after ${ms}ms waiting for ${label}`);
+}
+
+/** Bounds a blocking RPC call so a slow or rate-limiting relay degrades instead of hanging. */
+async function withTimeout(promise, label, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timeout after ${ms}ms in ${label}`)), ms);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function packageVersion(specifier) {
@@ -477,10 +491,11 @@ async function offlinePhase(api, report) {
 
 // ---------------------------------------------------------------- live phase
 
-async function addRelayAccount(api, name) {
+async function addRelayAccount(api, name, trackedAccountIds) {
   const accountId = await api.addAccount();
+  trackedAccountIds.push(accountId);
   const start = Date.now();
-  await api.addTransportFromQr(accountId, ACCOUNT_QR);
+  await withTimeout(api.addTransportFromQr(accountId, ACCOUNT_QR), `configure ${name}`, CONFIGURE_MS);
   await api.setConfig(accountId, "displayname", `Probe ${name}`);
   const self = await api.getContact(accountId, 1);
   const vcard = await api.makeVcard(accountId, [1]);
@@ -499,16 +514,15 @@ async function findContactByAddr(api, accountId, addr) {
   return contacts.find((c) => c.address === addr) ?? null;
 }
 
-async function livePhase(api, report) {
+async function livePhase(api, report, trackedAccountIds) {
   let alice, bob, carol;
   try {
-    alice = await addRelayAccount(api, "alice");
-    bob = await addRelayAccount(api, "bob");
+    alice = await addRelayAccount(api, "alice", trackedAccountIds);
+    bob = await addRelayAccount(api, "bob", trackedAccountIds);
   } catch (err) {
     report.skip("ID-16", "live relay accounts", `relay ${RELAY} unavailable: ${err.message}`);
-    return { accounts: [] };
+    return;
   }
-  const accounts = [alice, bob];
   report.evidence.liveAccounts = [alice, bob].map((a) => ({
     name: a.name,
     accountId: a.accountId,
@@ -649,8 +663,7 @@ async function livePhase(api, report) {
   // ID-23/24: unknown sender (a stranger that only has your vCard) and its quote/forward behaviour
   if (WANT_STRANGER) {
     try {
-      carol = await addRelayAccount(api, "carol");
-      accounts.push(carol);
+      carol = await addRelayAccount(api, "carol", trackedAccountIds);
     } catch (err) {
       report.skip("ID-23", "unknown sender (contact request)", `could not create 3rd account: ${err.message}`);
       carol = null;
@@ -754,8 +767,6 @@ async function livePhase(api, report) {
       }
     );
   }
-
-  return { accounts };
 }
 
 // ---------------------------------------------------------------- main
@@ -800,8 +811,7 @@ async function main() {
     if (OFFLINE) {
       report.skip("ID-16", "live relay accounts", "skipped via DC_PROBE_OFFLINE=1");
     } else {
-      const live = await livePhase(api, report);
-      accountIds.push(...live.accounts.map((a) => a.accountId));
+      await livePhase(api, report, accountIds);
     }
   } catch (err) {
     report.fail("ID-99", "probe run completed", err?.stack ?? String(err));

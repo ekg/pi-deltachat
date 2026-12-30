@@ -1,6 +1,11 @@
 # Cutover — replacing agent-comms with pi-deltachat
 
-**Status:** read-only inventory snapshot, taken on host `ulivo` at **2026-12-30 21:57 UTC**
+**Status:** read-only inventory snapshot, taken on host `ulivo` at **2026-12-30 21:57 UTC**.
+**Implementation update (same day, later):** the `pi-deltachat` extension is now implemented in this
+repo (`src/`, deterministic tests, live single-host acceptance in `docs/live-acceptance-result.json`,
+packaging/TUI/perf evidence in `docs/`); see `docs/GATES.md` for which §11 gates are live-passed,
+simulated, or still manual. Nothing in the fleet was modified or decommissioned; the inventory and
+blockers below remain the pre-cutover operator record and must be re-verified before any retirement.
 (22:57 CET). Live state may change: processes, tmux panes, device trust, and service state
 can move at any time, so **the operator must re-verify every item here immediately before
 decommissioning anything**. Nothing outside `/home/bot/pi-deltachat` was modified, and no
@@ -123,10 +128,13 @@ hazard that must be resolved before decommissioning.
 
 ## 5. Migration blockers (ranked)
 
-1. **No replacement exists yet.** `pi-deltachat` is a specification plus an empty package
-   skeleton; the §3 probes and §11 release gates are not passed. No workflow can be
-   decommissioned until a packed artifact passes the §1 two-host + phone demonstration with
-   agent-comms absent.
+1. **Replacement implemented, but §11 manual gates remain open.** `pi-deltachat` now has
+   source, lockfile, deterministic tests, Core/Pi probes, a single-host live acceptance run
+   (real relay + Core + Pi tool loop, deterministic mock model, phone stand-in), packaging/TUI
+   evidence and performance numbers (see `docs/GATES.md`). The physical two-host + stock
+   Android phone + reboot walkthrough has **not** been witnessed yet, and fleet hosts were
+   not inspected. No workflow can be decommissioned until those manual gates pass with
+   agent-comms absent; do not mark phone/two-host gates passed from the stand-in.
 2. **The hub cannot be restarted in its current state.** `hub.mjs` imports a deleted npm
    path. Any host reboot or service restart during the migration window drops cross-machine
    agent-comms for `puppost`, `lambda01`, `flippy` (etc.) before they have migrated. Decide
@@ -164,7 +172,8 @@ hazard that must be resolved before decommissioning.
 
 ### 0. Preconditions
 - Build, pack, and typecheck the extension; run the §3 boundary probes (identity, inbound,
-  outbound, Pi) and publish pinned-version/immutable-source evidence.
+  outbound, Pi) and publish pinned-version/immutable-source evidence (done in this repo;
+  verify on each target host and see `docs/GATES.md` for remaining manual gates).
 - Pass §11 release gates, including the §1 demonstration with agent-comms **absent**, two
   hosts with no inbound connections and no shared filesystem/VPN, and the phone walkthrough
   witnessed by a human (never mark phone tests passed from a mock).

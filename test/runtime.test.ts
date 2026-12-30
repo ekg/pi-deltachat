@@ -725,3 +725,59 @@ test("attachment read returns a safe local path only on explicit request; 16 KiB
     h.cleanup();
   }
 });
+
+test("restart reconciles dispatching batches from prior session file evidence, otherwise marks uncertain", async () => {
+  const h = makeRuntimeHarness();
+  try {
+    groupChat(h);
+    await h.rt.reconcileAll("test");
+    h.host.autoPersist = false;
+    h.core.addMessage({ chatId: 100, fromId: 10, text: "@theory restart evidence test", timestampMs: 1_000_100 });
+    await h.rt.reconcileAll("test");
+    h.advance(25);
+    await tick(h.rt);
+    const batchId = (h.host.sentMessages[0]!.message as { details: { batchId: string } }).details.batchId;
+    assert.equal(h.ledger.getBatch(batchId)?.state, "dispatching");
+    const sessionFile = path.join(h.root, "prev-session.jsonl");
+    fs.writeFileSync(
+      sessionFile,
+      [
+        JSON.stringify({ type: "session", version: 3, id: "sess", timestamp: new Date().toISOString() }),
+        JSON.stringify({
+          type: "custom_message",
+          id: "e1",
+          customType: INBOUND_CUSTOM_TYPE,
+          content: "inbound",
+          display: true,
+          details: { batchId },
+        }),
+        JSON.stringify({ type: "message", id: "e2", message: { role: "assistant", content: [] } }),
+      ].join("\n") + "\n",
+    );
+    h.ledger.db.prepare("UPDATE batches SET pi_session_ref = ? WHERE batch_id = ?").run(sessionFile, batchId);
+    // Simulate restart: current session transcript is empty.
+    h.host.entriesList = [];
+    h.host.session = "session:new";
+    await (h.rt as unknown as { reconcileBatchesWithSession: () => void }).reconcileBatchesWithSession();
+    const done = h.ledger.getBatch(batchId)!;
+    assert.equal(done.state, "turn_complete");
+    assert.equal(h.ledger.getIncoming(1000)?.state, "injected");
+    assert.equal((h.rt as unknown as { outstandingBatchId: string | null }).outstandingBatchId, null);
+    // A dispatching batch with no evidence anywhere becomes uncertain, not replayed.
+    h.core.addMessage({ chatId: 100, fromId: 10, text: "@theory no evidence", timestampMs: 1_000_200 });
+    await h.rt.reconcileAll("test");
+    h.advance(25);
+    await tick(h.rt);
+    assert.equal(h.host.sentMessages.length, 2);
+    const batch2 = (h.host.sentMessages[1]!.message as { details: { batchId: string } }).details.batchId;
+    h.ledger.db.prepare("UPDATE batches SET pi_session_ref = ? WHERE batch_id = ?").run(path.join(h.root, "missing.jsonl"), batch2);
+    h.host.entriesList = [];
+    await (h.rt as unknown as { reconcileBatchesWithSession: () => void }).reconcileBatchesWithSession();
+    assert.equal(h.ledger.getBatch(batch2)?.state, "uncertain");
+    assert.match(h.ledger.getBatch(batch2)?.error ?? "", /without session evidence/);
+    const pending = await h.rt.command("pending");
+    assert.match(pending, new RegExp(`b:${batch2}`));
+  } finally {
+    h.cleanup();
+  }
+});

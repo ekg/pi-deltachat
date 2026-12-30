@@ -1228,13 +1228,13 @@ export class Ledger {
     });
   }
 
-  markBatchTurnComplete(batchId: string, now: number, unanswered: boolean): void {
+  markBatchTurnComplete(batchId: string, now: number, unanswered: boolean, note?: string): void {
     this.transaction(() => {
       this.db
         .prepare(
-          "UPDATE batches SET state = 'turn_complete', completed_at = ?, unanswered = ? WHERE batch_id = ? AND state IN ('injected','uncertain')",
+          "UPDATE batches SET state = 'turn_complete', completed_at = ?, unanswered = ?, error = COALESCE(error, ?) WHERE batch_id = ? AND state IN ('injected','uncertain')",
         )
-        .run(now, unanswered ? 1 : 0, batchId);
+        .run(now, unanswered ? 1 : 0, note ?? null, batchId);
       this.db
         .prepare("UPDATE incoming SET turn_completed_at = ? WHERE batch_id = ? AND state = 'injected'")
         .run(now, batchId);

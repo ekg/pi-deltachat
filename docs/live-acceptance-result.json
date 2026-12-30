@@ -1,12 +1,12 @@
 {
-  "timestamp": "2026-12-30T22:24:43.389Z",
+  "timestamp": "2026-12-30T22:32:35.675Z",
   "relay": "nine.testrun.org/new",
   "node": "v25.4.0",
   "core": "v2.73.0",
   "jsonrpc": "2.73.0",
   "pi": "1.12.0",
   "model": "deterministic local mock OpenAI-compatible server (real Pi tool loop; no paid model calls)",
-  "topology": "single host, separate directories/workspaces/processes for host A, host B and phone stand-in; not two physical hosts or an Android device",
+  "topology": "single host, separate directories/workspaces/processes for hostA theory, hostB lean, hostC observer and phone stand-in; not two physical hosts or an Android device",
   "results": [
     {
       "name": "theory /dc init in live relay",
@@ -29,14 +29,24 @@
       "detail": ""
     },
     {
+      "name": "observer /dc init in live relay",
+      "status": "PASS",
+      "detail": "Profile \"observer\" initialized."
+    },
+    {
+      "name": "observer identity resolves",
+      "status": "PASS",
+      "detail": ""
+    },
+    {
       "name": "one Core child per profile",
       "status": "PASS",
-      "detail": "theory=1891259 lean=1891258"
+      "detail": "theory=1936979 lean=1936981"
     },
     {
       "name": "phone profile provisioned",
       "status": "PASS",
-      "detail": "6l…@nine.testrun.org"
+      "detail": "mv…@nine.testrun.org"
     },
     {
       "name": "theory /dc pair displays private QR/link",
@@ -51,7 +61,7 @@
     {
       "name": "theory trust prompt",
       "status": "NOTE",
-      "detail": "Contact ref: ct_Ly3aHv6ZINV6EhSi"
+      "detail": "Contact ref: ct_0HuVaCzyfe91ckei"
     },
     {
       "name": "lean /dc pair displays private QR/link",
@@ -66,7 +76,22 @@
     {
       "name": "lean /dc pair <invite> pairs in background and reports key-bound ref",
       "status": "PASS",
-      "detail": "pi-deltachat hold on chat ch_d_z5oWYCQ6IQ: untrusted_member:12"
+      "detail": "pi-deltachat hold on chat ch_d_t8kSyHf_4J: untrusted_member:12"
+    },
+    {
+      "name": "observer pairs with theory via invite",
+      "status": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "observer pairs with lean via invite",
+      "status": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "phone SecureJoin observer contact key matches QR fingerprint",
+      "status": "PASS",
+      "detail": ""
     },
     {
       "name": "pairwise approvals local and persistent",
@@ -74,7 +99,7 @@
       "detail": ""
     },
     {
-      "name": "new all-trusted group from phone works without config edit",
+      "name": "new all-trusted group from phone works without config edit (3 approved identities)",
       "status": "PASS",
       "detail": ""
     },
@@ -86,7 +111,7 @@
     {
       "name": "lean native reply resolves to theory request parent on phone",
       "status": "PASS",
-      "detail": "parentId=29 requestId=29"
+      "detail": "parentId=36 requestId=36"
     },
     {
       "name": "theory woke on native reply and posted conclusion without human dispatch",
@@ -99,14 +124,19 @@
       "detail": "agent messages=3 (@lean does Lemma 3 s | Counterexample: with | Conclusion: the weak)"
     },
     {
+      "name": "third trusted agent observing the group spent zero model tokens",
+      "status": "PASS",
+      "detail": "observer model calls=0"
+    },
+    {
       "name": "theory ledger recorded open request answered",
       "status": "PASS",
-      "detail": "{\"request_id\":\"lemma3-1798669433464\",\"state\":\"answered\",\"answer_ref\":\"m_r_jFy4bgDOr3\",\"answered_at\":1798669436773}"
+      "detail": "{\"request_id\":\"lemma3-1798669900856\",\"state\":\"answered\",\"answer_ref\":\"m_x_nu5r3h-O52\",\"answered_at\":1798669904088}"
     },
     {
       "name": "theory batches completed and answered",
       "status": "PASS",
-      "detail": "[{\"batch_id\":\"batch_LF1H0it1hVNru1N5\",\"state\":\"turn_complete\",\"unanswered\":0,\"trigger_kind\":\"operator\"},{\"batch_id\":\"batch_DK-11uz4emiwQJgw\",\"state\":\"turn_complete\",\"unanswered\":0,\"trigger_kind\":\"peer\"}]"
+      "detail": "[{\"batch_id\":\"batch__R36Pb1L0jhnJwj6\",\"state\":\"turn_complete\",\"unanswered\":0,\"trigger_kind\":\"operator\"},{\"batch_id\":\"batch_Zqfm0Xw7p3aGeJzI\",\"state\":\"turn_complete\",\"unanswered\":0,\"trigger_kind\":\"peer\"}]"
     },
     {
       "name": "no uncertain outgoing in theory ledger",
@@ -116,7 +146,7 @@
     {
       "name": "lean ledger recorded addressed mention",
       "status": "PASS",
-      "detail": "{\"core_msg_id\":26,\"state\":\"injected\",\"reason\":\"mention\",\"parent_ref\":\"m_o_7SDlDZmtEQ\"}"
+      "detail": "{\"core_msg_id\":31,\"state\":\"injected\",\"reason\":\"mention\",\"parent_ref\":\"m_t_MjlPqHGxE5\"}"
     },
     {
       "name": "lean batch completed",
@@ -126,7 +156,7 @@
     {
       "name": "lean graceful stop reaps Core child",
       "status": "PASS",
-      "detail": "pid=1891258"
+      "detail": "pid=1936981"
     },
     {
       "name": "restart with existing profile produced exactly one answer",
@@ -136,7 +166,7 @@
     {
       "name": "lean restart preserved identity",
       "status": "PASS",
-      "detail": "before=s6…@nine.testrun.org"
+      "detail": "before=g2…@nine.testrun.org"
     },
     {
       "name": "theory identity unchanged",
@@ -146,7 +176,7 @@
     {
       "name": "Core downloaded message and ledger persisted it before dispatch",
       "status": "PASS",
-      "detail": "{\"core_msg_id\":37,\"state\":\"queued\",\"reason\":\"dm\"}"
+      "detail": "{\"core_msg_id\":44,\"state\":\"queued\",\"reason\":\"dm\"}"
     },
     {
       "name": "orphan Core behavior after SIGKILL",
@@ -186,7 +216,7 @@
     {
       "name": "incoming while paused preserved as held paused",
       "status": "PASS",
-      "detail": "{\"core_msg_id\":36,\"state\":\"held\",\"reason\":\"paused\"}"
+      "detail": "{\"core_msg_id\":44,\"state\":\"held\",\"reason\":\"paused\"}"
     },
     {
       "name": "status works while paused without model turn",
@@ -217,6 +247,11 @@
       "name": "fresh message after resume wakes normally",
       "status": "PASS",
       "detail": ""
+    },
+    {
+      "name": "small file round-tripped from dc-exchange through Core to phone",
+      "status": "PASS",
+      "detail": "name=note.txt bytes=20 state=Done"
     },
     {
       "name": "theory Core child stopped",
@@ -251,15 +286,15 @@
     {
       "name": "agents made model turns via real Pi tool loop",
       "status": "PASS",
-      "detail": "theory=8 lean=8"
+      "detail": "theory=10 lean=8"
     }
   ],
   "metrics": {
-    "totalMs": 62623,
-    "initMs": 2313,
-    "requestLatencyMs": 3236,
-    "replyLatencyMs": 6250,
-    "conclusionLatencyMs": 8763,
-    "offlineReplyMs": 6576
+    "totalMs": 72188,
+    "initMs": 1925,
+    "requestLatencyMs": 3382,
+    "replyLatencyMs": 5895,
+    "conclusionLatencyMs": 8910,
+    "offlineReplyMs": 6552
   }
 }

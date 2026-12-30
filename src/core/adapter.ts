@@ -1104,6 +1104,15 @@ export class CoreAdapter {
     );
   }
 
+  async getDatabaseDir(): Promise<string | null> {
+    try {
+      const info = await withTimeout(this.rpc().getInfo(this.needAccount()), 10000, "getInfo");
+      return info.database_dir ?? null;
+    } catch {
+      return null;
+    }
+  }
+
   async getBlobDir(): Promise<string | null> {
     try {
       const info = await withTimeout(this.rpc().getInfo(this.needAccount()), 10000, "getInfo");

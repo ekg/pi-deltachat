@@ -36,6 +36,8 @@ export interface ProfileBinding {
   relay: string | null;
   createdAt: number;
   coreVersion: string;
+  /** Local Core account directory basename (UUID) for replacement/restore detection. */
+  coreAccountDir?: string;
 }
 
 export function resolveAgentDir(): string {
@@ -187,6 +189,7 @@ export function newBinding(input: {
   relay: string | null;
   coreVersion: string;
   generation?: string;
+  coreAccountDir?: string;
   now?: number;
 }): ProfileBinding {
   const now = input.now ?? Date.now();
@@ -202,6 +205,7 @@ export function newBinding(input: {
     relay: input.relay,
     createdAt: now,
     coreVersion: input.coreVersion,
+    ...(input.coreAccountDir ? { coreAccountDir: input.coreAccountDir } : {}),
   };
 }
 
