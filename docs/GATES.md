@@ -33,7 +33,7 @@ timings), `docs/probes/identity.md`, `docs/probes/messages.md`,
 
 | # | Gate | Result | Evidence / gaps |
 | --- | --- | --- | --- |
-| 1 | No profile flag = zero active messaging resources; repeated reloads/restarts leave one listener/one child; competing process cannot take over | **SIMULATED PASS + LIVE PASS (restarts/one child/one owner)**; **PACKAGED NO-FLAG/TUI RELOAD** see `docs/PACKAGING.md` | unit profile lock (second owner `owner_conflict`, SIGKILL crash release); live one Core child per profile, restart, orphan exit; packaging/TUI checks |
+| 1 | No profile flag = zero active messaging resources (only local `/dc attach` admin command; no Core/tools/instructions/state) and hot attach in an existing session; repeated reloads/restarts leave one listener/one child; competing process cannot take over | **SIMULATED PASS + LIVE PASS (restarts/one child/one owner) + PACKAGED HOT-ATTACH/TUI RELOAD PASS** | unit profile lock (second owner `owner_conflict`, SIGKILL crash release); live one Core child per profile, restart, orphan exit; packaging RPC hot attach and TUI `/dc attach` + `/reload` checks in `docs/PACKAGING.md` |
 | 2 | Same name different key, unauthorized group member, forged alias in body, forwarded operator command from unknown, revoked peer, wrong-profile DB fail closed; valid trusted peer relay works | **SIMULATED PASS**; **LIVE PASS** for untrusted member hold, revoked member hold/re-trust, trusted peers/group eligibility. Forged alias/forwarded command/wrong-profile refs are table-driven unit cases | `test/policy.test.ts`, `test/refs.test.ts`, `test/runtime.test.ts`; live result membership/revocation checks; probe ID-06..12/13-15 |
 | 3 | New all-trusted group created on phone works without config edit; third agent observing spends zero tokens; mention in quotation or later in sentence wakes nobody | **LIVE PASS** for phone-created all-trusted 3-agent group and zero observer model calls; **SIMULATED PASS** for quote/later-mention rules; physical Android **UNTESTED/MANUAL** | live result (`observer model calls=0`, group eligible); policy tests |
 | 4 | Concurrent DM/group traffic never swaps destinations; busy agent finishes turn before new work; private local response never broadcast automatically | **SIMULATED PASS** (one outstanding batch, busy queue, destination assertions, 3-send group count) + **LIVE PASS** for no automatic broadcast/extra agent messages | runtime tests "one outstanding batch…", vertical slice; live result |
@@ -46,7 +46,7 @@ timings), `docs/probes/identity.md`, `docs/probes/messages.md`,
 ## Honest summary
 
 - **Live, reproduced on this host:** `scripts/live-acceptance.mjs` — 54 PASS /
-  0 FAIL / 2 NOTE checks (latest post-review run `2026-12-30T22:44Z`, 71.7 s): real
+  0 FAIL / 2 NOTE checks (latest run `2026-12-31T09:49Z`, 71.4 s): real
   relay/Core/Delta Chat messages, real Pi RPC sessions and tool execution, two
   working agent profiles plus an observing third agent and a stock-Core phone
   stand-in, deterministic mock model, disposable profiles. See
@@ -55,7 +55,7 @@ timings), `docs/probes/identity.md`, `docs/probes/messages.md`,
   UNTESTED) and `probes/identity-probe.mjs` (offline 15 PASS / 0 FAIL / 1 SKIP;
   live 22 PASS / 0 FAIL through ID-22, optional third-account phase not
   asserted).
-- **Deterministic CI:** `npm test` — 63 tests, 63 pass, 0 fail (policy,
+- **Deterministic CI:** `npm test` — 64 tests, 64 pass, 0 fail (policy,
   ledger, files, refs, profile locks, runtime with fake Core/Pi; no relay, no
   model calls).
 - **Not yet witnessed by a human and therefore not claimed passed:** physical

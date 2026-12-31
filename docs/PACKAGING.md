@@ -26,7 +26,7 @@ The packed artifact is separate from a repo checkout with `-e`:
 | Component | Version / value |
 | --- | --- |
 | Host | `ulivo`, Linux `6.8.0-90-generic` x64 |
-| Repo state | working tree after review fixes (commit `57b4c2a` plus the post-review fixes and final docs); `npm pack` packs the working tree |
+| Repo state | working tree with hot `/dc attach` + `/reload` reattach support (post-review fixes and final docs); `npm pack` packs the working tree |
 | Node.js | `v25.4.0` |
 | npm | `11.13.0` |
 | Pi | `1.12.0` (managed install at `/home/bot/.pi/agent/install/releases/1.12.0`) |
@@ -54,7 +54,7 @@ npm run pack:check          # npm pack --dry-run
 Observed on the verification host:
 
 - `npm run typecheck`: PASS (no diagnostics)
-- `npm test`: PASS, 63 tests / 63 pass / 0 fail
+- `npm test`: PASS, 64 tests / 64 pass / 0 fail
 - `npm run pack:check`: PASS, 33 files in the final verification run (includes `docs/PACKAGING.md`, `docs/REVIEW.md`, probes and scripts)
 
 ### Pack
@@ -214,10 +214,10 @@ RPC session with no `-e`, installed package via settings, no `--dc-profile`.
 
 | Status | Check | Evidence |
 | --- | --- | --- |
-| PASS | `/dc` command is not registered | `get_commands` returns only `llama,mcp` |
+| PASS | only local `/dc` admin command registered | `get_commands` returns `dc,llama,mcp`; no `dc_*` tools |
 | PASS | no extension load error on stderr | stderr empty |
 | PASS | no Core child process | process scan by `DC_ACCOUNTS_PATH` under the temp agent dir: none |
-| PASS | no Delta Chat state dir created | `<tmp>/agent/deltachat` absent |
+| PASS | `/dc status` explains hot attach and no state dir exists | `No Delta Chat profile attached. Use /dc attach <profile-name>.`; `<tmp>/agent/deltachat` absent |
 | PASS | model turn works and no `dc_*` tools are registered | model request `tools=read,bash,edit,write` |
 | PASS | no Core child and no state dir after stop | process scan none, state dir absent |
 
@@ -268,6 +268,29 @@ dcpack/ledger.sqlite file 600
 dcpack/profile.json file 600
 ```
 
+### Hot attach in an existing RPC session (no restart)
+
+New packed check (`scripts/pack-tui-check.mjs`): start Pi RPC with **no** `--dc-profile` and a
+persistent session dir, then attach the already-initialized profile in-process:
+
+| Status | Check | Evidence |
+| --- | --- | --- |
+| PASS | `/dc` command available without `--dc-profile` | `get_commands` includes `dc` |
+| PASS | initially inert | `/dc status` reports `No Delta Chat profile attached`; no `dc_*` tools on model turn |
+| PASS | `/dc attach dcpack` attaches existing profile without restarting Pi | notification `Profile "dcpack" attached and ready`; `/dc status` reports `profile: dcpack (ready)` |
+| PASS | exactly one Core child after attach | `core.pid` PID alive, one child |
+| PASS | tools + prompt guidance appear in same session | next model request tools include `dc_list, dc_read, dc_send, dc_group` and system prompt has `## Delta Chat messaging` |
+| PASS | per-session selection persisted owner-only | `<agent-dir>/deltachat/sessions/*.json` mode `0600` |
+| PASS | clean stop | exit 0; zero Core children after stop |
+
+### Interactive TUI hot attach + `/reload` reattach
+
+| Status | Check | Evidence |
+| --- | --- | --- |
+| PASS | TUI starts inert without `--dc-profile` | no Core child; `/dc status` explains attach |
+| PASS | `/dc attach dcpack` in TUI attaches profile | notification observed; `profile: dcpack (ready)` |
+| PASS | `/reload` reattaches from saved session selection with no flag | old Core PID torn down; exactly one new Core child; `/dc status` ready after reload; no restart of the Pi session |
+
 ### Persistent RPC: two sequential starts/stops
 
 Same initialized profile, packed-installed package, two full Pi RPC processes one after
@@ -312,9 +335,9 @@ socket file cleaned up; no Pi/Core process under the temp root remained.
 | Aspect | Packed artifact | RPC mode | TUI mode |
 | --- | --- | --- | --- |
 | How loaded | `npm:pi-deltachat@file:<tarball>` installed under `<agent-dir>/npm/node_modules/pi-deltachat`; no `-e`, no repo path | Same installed package; `--mode rpc` reads JSONL on stdin, writes JSONL on stdout | Same installed package; interactive TUI in terminal/tmux |
-| No `--dc-profile` | Installed but inert: no `/dc`, no `dc_*` tools, no Core, no state dir | Verified via `get_commands` and one model turn | Not separately repeated; same `session_start` branch |
+| No `--dc-profile` | Installed but inert: local `/dc` admin command only, no `dc_*` tools, no Core, no state dir; `/dc attach` persists per-session selection | Verified via `get_commands`, `/dc status`, one model turn, hot attach | Verified via TUI `/dc attach` + `/reload` reattach |
 | With `--dc-profile` | `/dc` command and four tools come from the packed install path | `prompt` runs `/dc ...` immediately; notifications via `extension_ui_request.notify`; `get_commands` shows `dc` | Commands typed into editor; output via `ui.notify` in transcript; `[Extensions]` header shows package |
-| `/reload` | Not applicable | Not supported by Pi 1.12.0 RPC (no RPC reload record; `/reload` prompt goes to model) | Supported: `Reloaded keybindings, extensions, ...`; session shutdown stops old Core and new session starts one new Core |
+| `/reload` | Not applicable | Not supported by Pi 1.12.0 RPC (no RPC reload record; `/reload` prompt goes to model) | Supported: `Reloaded keybindings, extensions, ...`; session shutdown stops old Core and new session reattaches hot-attached profile from per-session selection with one new Core |
 | Core child count | One per running initialized profile | Verified 1 while running, 0 after stop in both runs | Verified 1 before reload, 1 after reload, 0 after Ctrl+C twice |
 | Session stop | — | Stdin EOF -> clean shutdown, exit 0 | Ctrl+C twice (or `/quit`) -> clean shutdown |
 

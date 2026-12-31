@@ -6,7 +6,7 @@ A named agent owns one Delta Chat profile, one workspace, one active Pi session 
 
 The extension itself provides:
 
-- `--dc-profile <name>` (no flag = completely inert: no Core, credentials, state, tools or prompt instructions)
+- `--dc-profile <name>` (no flag = inert: no Core, credentials, tools or prompt instructions; only the local `/dc attach <profile>` admin command is available)
 - `/dc init|pair|trust|revoke|chats|mode|pause|resume|status|pending|resolve`
 - four strict-schema model tools: `dc_list`, `dc_read`, `dc_send`, `dc_group`
 - durable SQLite delivery ledger with dedupe, holds, requests, loop budgets and crash recovery
@@ -27,6 +27,18 @@ pi --dc-profile theory
 /dc init
 /dc pair
 ```
+
+Already in an existing Pi session? Keep the conversation and hot-attach:
+
+```text
+/dc attach theory     # attach existing/new profile to this session now
+/dc init              # only if it is not initialized yet
+/dc pair
+```
+
+The attachment is persisted per Pi session, so `/reload` reattaches the same
+profile without restarting the session. A fresh session with no flag and no
+saved attachment stays inert; nothing auto-enrolls from the workspace path.
 
 Then on the other device/agent scan the private invite (or run `/dc pair <invite>` from another agent), verify the fingerprint out of band, and grant authority locally:
 
@@ -79,7 +91,8 @@ phone test.
 ## State and safety
 
 - State: `<Pi agent dir>/deltachat/<profile>/` (`profile.json`, `ledger.sqlite`,
-  `core/`, `incoming/`, `core.pid`), owner-only (`0700` dirs, `0600` files),
+  `core/`, `incoming/`, `core.pid`) plus per-session attachment records in
+  `<Pi agent dir>/deltachat/sessions/`; owner-only (`0700` dirs, `0600` files),
   symlinks rejected.
 - One OS-backed abstract-socket lock per profile; a second live owner exits the
   messaging path with a clear error; crash releases the lock.

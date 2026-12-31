@@ -306,6 +306,49 @@ export function ownerOnlyMode(filePath: string): number | null {
   }
 }
 
+
+export interface SessionSelection {
+  version: 1;
+  profile: string;
+  workspace: string;
+  attachedAt: number;
+}
+
+function sessionSelectionFile(sessionKey: string): string {
+  const hash = createHash("sha256").update(sessionKey).digest("hex");
+  return path.join(resolveAgentDir(), "deltachat", "sessions", `${hash}.json`);
+}
+
+/**
+ * Load the explicit profile attached to this Pi session (if any). This never
+ * creates directories or state; a fresh session with no selection stays inert.
+ */
+export function loadSessionSelection(sessionKey: string): SessionSelection | null {
+  const agentDir = resolveAgentDir();
+  assertNotSymlink(path.join(agentDir, "deltachat"), "dir");
+  assertNotSymlink(path.join(agentDir, "deltachat", "sessions"), "dir");
+  const parsed = readJsonFileNoSymlink<SessionSelection>(sessionSelectionFile(sessionKey));
+  if (!parsed) return null;
+  if (
+    parsed.version !== 1 ||
+    typeof parsed.profile !== "string" ||
+    !PROFILE_NAME_RE.test(parsed.profile) ||
+    typeof parsed.workspace !== "string" ||
+    typeof parsed.attachedAt !== "number"
+  ) {
+    throw new DcError("ledger_error", "unreadable session profile selection; refusing to attach automatically");
+  }
+  return parsed;
+}
+
+export function saveSessionSelection(sessionKey: string, selection: SessionSelection): void {
+  const agentDir = resolveAgentDir();
+  const stateRoot = path.join(agentDir, "deltachat");
+  ensureOwnerDir(stateRoot);
+  ensureOwnerDir(path.join(stateRoot, "sessions"));
+  writeOwnerFileNoSymlink(sessionSelectionFile(sessionKey), JSON.stringify(selection, null, 2));
+}
+
 export function parseDuplicateProfileArgs(argv: string[]): { values: string[]; duplicate: boolean } {
   const values: string[] = [];
   for (let i = 0; i < argv.length; i++) {

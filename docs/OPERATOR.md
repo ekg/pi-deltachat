@@ -22,9 +22,12 @@ Genuine version pins and Core compatibility are in
 Core binary can be supplied with `PI_DC_CORE_BINARY=/path/to/deltachat-rpc-server`
 (the version must still be `v2.73.0` unless `PI_DC_ALLOW_OTHER_CORE_VERSION=1`).
 
-With **no** `--dc-profile`, the extension is inert: no Core child, no
-credentials, no state files, no model tools, no `/dc` command and no prompt
-instructions.
+With **no** `--dc-profile` and no saved session attachment, the extension is
+inert: no Core child, no credentials, no state files, no model tools and no
+prompt instructions. Only the local `/dc` admin command (for `/dc attach
+<profile>`, `/dc status`, help) is registered so an existing session can
+hot-attach without restarting. Fresh sessions never auto-enroll from the
+workspace path.
 
 ## Select a profile and initialize it
 
@@ -37,6 +40,37 @@ pi --dc-profile theory
 cd ~/work/lean
 pi --dc-profile lean
 ```
+
+### Hot attach in an existing Pi session
+
+You do **not** have to start a new Pi session just to get an identity. In any
+running Pi session, keep the conversation and run locally:
+
+```text
+/dc attach theory
+/dc status
+```
+
+- If the profile is already initialized, `/dc attach` starts its Core child and
+  makes the four `dc_*` tools and Delta Chat guidance available immediately in
+  the same session (`registerTool` and `registerFlag` are not needed at
+  startup). `/dc init`, `/dc pair`, `/dc trust`, etc. then work as usual.
+- If the profile is new/uninitialized, `/dc attach theory` attaches it without
+  spawning Core; run `/dc init` next.
+- The attachment is stored per Pi session under
+  `<Pi agent dir>/deltachat/sessions/<sha256(session-ref)>.json` (owner-only,
+  `0600`). `/reload` tears down the old instance and the new `session_start`
+  reattaches the same profile from that record, preserving the session. A
+  fresh session has no record and stays inert.
+- Explicit `--dc-profile <name>` overrides a saved session attachment and
+  updates the record; `/dc attach <other>` stops/rebinds the current profile
+  (same session, tools follow the new runtime). One process still owns one
+  active profile at a time.
+- No profile is ever selected from cwd, hostname or model text; `/dc attach`
+  is a local operator command only and is rejected in non-local/model paths.
+- In interactive TUI, `/dc` has argument completions, so the first Enter after
+  typing `/dc attach ...` may be consumed by the completion menu (press Escape
+  then Enter, or Enter twice).
 
 In the Pi TUI (or persistent RPC client), create the profile once:
 
@@ -148,6 +182,7 @@ RPC client). Incoming chat text is never evaluated as a Pi slash command.
 
 | Command | Behavior |
 | --- | --- |
+| `/dc attach <profile>` | Hot-attach or switch this Pi session to a named profile without restarting; persists the attachment per session so `/reload` reattaches. With no profile attached, `/dc status` explains this command |
 | `/dc init [relay-url\|DCACCOUNT:...\|DCLOGIN:...\|custom]` | Provision once, show identity; idempotent; local confirmation to rebind workspace or create fresh baseline |
 | `/dc pair [invite]` | Display private SecureJoin contact QR+link, or confirm and scan a privately supplied contact invite |
 | `/dc trust <contact-ref> operator\|peer <alias>` | Show verified identity, require local confirmation, refuse alias collisions |
@@ -289,6 +324,11 @@ private and is never forwarded automatically.
   replayed. A crashed owner releases the abstract-socket lock automatically;
   the next owner reaps a matching orphan Core process (verified: Core also
   exits on stdin EOF after parent SIGKILL).
+- **Hot attach / `/reload`:** `/dc attach <profile>` is an in-process local
+  attachment; `/reload` runs `session_shutdown` on the old instance (stops
+  Core, releases lock) then the fresh instance reattaches from the per-session
+  record if one exists, leaving one Core child. Use `--dc-profile` when
+  launching a brand-new session with no saved attachment.
 - **Stopping agents:** quit Pi or send shutdown; no background Pi/Core service
   remains. Phones retain their Delta Chat chats and history. Do not kill a
   running turn with `/dc pause`; pause only stops future wakes.

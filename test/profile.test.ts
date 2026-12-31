@@ -185,3 +185,58 @@ test("relay labels strip credentials, query strings and DCLOGIN tokens", async (
   assert.equal(sanitizeRelayLabel(null), "https://nine.testrun.org/new");
   assert.equal(sanitizeRelayLabel("user:secret@relay.example"), "relay.example");
 });
+
+test("session profile selection is owner-only, keyed by hash, and load is side-effect free", async () => {
+  const fsmod = await import("node:fs");
+  const osmod = await import("node:os");
+  const pathmod = await import("node:path");
+  const {
+    loadSessionSelection,
+    saveSessionSelection,
+  } = await import("../src/profile.ts");
+  const root = fsmod.mkdtempSync(pathmod.join(osmod.tmpdir(), "pi-dc-selsel-"));
+  const agentDir = pathmod.join(root, "agent");
+  fsmod.mkdirSync(agentDir, { recursive: true });
+  const prev = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  try {
+    // No selection: null, and no deltachat state directory created.
+    assert.equal(loadSessionSelection("session:abc"), null);
+    assert.equal(fsmod.existsSync(pathmod.join(agentDir, "deltachat")), false);
+    saveSessionSelection("session:abc", {
+      version: 1,
+      profile: "theory",
+      workspace: "/tmp/ws",
+      attachedAt: 1234,
+    });
+    const sessionsDir = pathmod.join(agentDir, "deltachat", "sessions");
+    assert.equal(fsmod.statSync(sessionsDir).mode & 0o777, 0o700);
+    const files = fsmod.readdirSync(sessionsDir);
+    assert.equal(files.length, 1);
+    assert.ok(!files[0]!.includes("abc"), "session key is hashed, not stored as filename");
+    assert.equal(fsmod.statSync(pathmod.join(sessionsDir, files[0]!)).mode & 0o777, 0o600);
+    const loaded = loadSessionSelection("session:abc");
+    assert.equal(loaded?.profile, "theory");
+    assert.equal(loaded?.workspace, "/tmp/ws");
+    assert.equal(loadSessionSelection("session:other"), null);
+    // Invalid stored profile name fails closed.
+    fsmod.writeFileSync(
+      pathmod.join(sessionsDir, files[0]!),
+      JSON.stringify({ version: 1, profile: "Bad Name", workspace: "/tmp", attachedAt: 1 }),
+    );
+    assert.throws(() => loadSessionSelection("session:abc"), /unreadable session profile selection/);
+    // Symlink selection file rejected.
+    const real = pathmod.join(sessionsDir, "real.json");
+    fsmod.renameSync(pathmod.join(sessionsDir, files[0]!), real);
+    const linkName = pathmod.join(sessionsDir, files[0]!);
+    fsmod.symlinkSync(real, linkName);
+    assert.throws(
+      () => loadSessionSelection("session:abc"),
+      (e: unknown) => e instanceof DcError && e.code === "path_rejected",
+    );
+  } finally {
+    if (prev === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prev;
+    fsmod.rmSync(root, { recursive: true, force: true });
+  }
+});

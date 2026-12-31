@@ -1,16 +1,24 @@
 /**
  * Pi extension entry point.
  *
- * Registers the --dc-profile flag. With no explicit profile the extension is
- * completely inert: no Core child, no credentials, no tools and no prompt
- * instructions. With a valid profile it registers /dc, the four model tools
- * and session hooks around one ProfileRuntime.
+ * Registers the --dc-profile flag and a minimal local /dc command. With no
+ * profile selected the extension remains inert (no Core child, credentials,
+ * tools or prompt instructions) unless the local operator explicitly runs
+ * `/dc attach <profile>` in an existing session. An explicit attachment is
+ * persisted per Pi session so `/reload` reattaches the same profile without
+ * restarting the conversation.
  */
 
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { ProfileRuntime, INBOUND_CUSTOM_TYPE, type HostActions, type SessionEntryLike } from "./runtime.ts";
-import { parseDuplicateProfileArgs, validateProfileName } from "./profile.ts";
+import {
+  loadSessionSelection,
+  parseDuplicateProfileArgs,
+  saveSessionSelection,
+  validateProfileName,
+  type SessionSelection,
+} from "./profile.ts";
 import { PROFILE_NAME_RE } from "./types.ts";
 import { DcError } from "./errors.ts";
 
@@ -71,6 +79,21 @@ const GUIDELINE_LINES = [
   "Use dc_group only after an explicit operator request; it requires operator-authenticated context and local operator approval.",
 ];
 
+const SUBS = [
+  "attach",
+  "init",
+  "pair",
+  "trust",
+  "revoke",
+  "chats",
+  "mode",
+  "pause",
+  "resume",
+  "status",
+  "pending",
+  "resolve",
+];
+
 export default function piDeltachatExtension(pi: ExtensionAPI) {
   pi.registerFlag("dc-profile", {
     description: "Delta Chat persistent agent profile name (^[a-z][a-z0-9_-]{0,47}$)",
@@ -80,7 +103,7 @@ export default function piDeltachatExtension(pi: ExtensionAPI) {
   let latestCtx: ExtensionContext | undefined;
   let runtime: ProfileRuntime | null = null;
   let runtimeProfile: string | null = null;
-  let resourcesRegistered = false;
+  let toolsRegistered = false;
   let sessionGeneration = 0;
 
   const host: HostActions = {
@@ -179,40 +202,26 @@ export default function piDeltachatExtension(pi: ExtensionAPI) {
     return { name: raw, error: null };
   }
 
-  function registerResources(): void {
-    if (resourcesRegistered) return;
-    resourcesRegistered = true;
+  function persistSelection(profileName: string): string | null {
+    const key = host.sessionRef();
+    if (!key) return "this Pi session has no file/id, so the attachment will not survive /reload";
+    const selectionRecord: SessionSelection = {
+      version: 1,
+      profile: profileName,
+      workspace: host.cwd(),
+      attachedAt: Date.now(),
+    };
+    try {
+      saveSessionSelection(key, selectionRecord);
+      return null;
+    } catch (err) {
+      return (err as Error).message;
+    }
+  }
 
-    pi.registerCommand("dc", {
-      description: "Delta Chat profile administration: /dc <init|pair|trust|revoke|chats|mode|pause|resume|status|pending|resolve>",
-      getArgumentCompletions: (prefix: string) => {
-        const subs = [
-          "init",
-          "pair",
-          "trust",
-          "revoke",
-          "chats",
-          "mode",
-          "pause",
-          "resume",
-          "status",
-          "pending",
-          "resolve",
-        ];
-        const p = prefix.trim().toLowerCase();
-        const matches = subs.filter((s) => s.startsWith(p));
-        return matches.length ? matches.map((s) => ({ value: s, label: s })) : null;
-      },
-      handler: async (args: string, ctx: ExtensionCommandContext) => {
-        latestCtx = ctx;
-        if (!runtime) {
-          ctx.ui.notify("Delta Chat profile runtime is not available in this session.", "warning");
-          return;
-        }
-        const out = await runtime.command(args);
-        ctx.ui.notify(out, "info");
-      },
-    });
+  function registerTools(): void {
+    if (toolsRegistered) return;
+    toolsRegistered = true;
 
     pi.registerTool({
       name: "dc_list",
@@ -285,35 +294,184 @@ export default function piDeltachatExtension(pi: ExtensionAPI) {
     });
   }
 
-  pi.on("session_start", async (_event, ctx) => {
+  /**
+   * Attach (or switch) this Pi session to a named profile. Registers the four
+   * model tools on first use, starts the runtime and persists the attachment
+   * per session so /reload reattaches. Never called from model prose.
+   */
+  async function attachProfile(
+    profileName: string,
+    ctx?: ExtensionContext,
+    opts: { persist?: boolean; announce?: boolean } = {},
+  ): Promise<string> {
+    if (ctx) latestCtx = ctx;
+    if (!PROFILE_NAME_RE.test(profileName)) {
+      return `Invalid profile name "${profileName}": must match ^[a-z][a-z0-9_-]{0,47}$`;
+    }
+    try {
+      validateProfileName(profileName);
+    } catch (err) {
+      return (err as Error).message;
+    }
+    if (runtime && runtimeProfile === profileName && runtime.status !== "stopped") {
+      await runtime.start();
+      const warn = opts.persist === false ? null : persistSelection(profileName);
+      const status = await runtime.command("status");
+      return `Delta Chat profile "${profileName}" is already attached.\n${status}${warn ? `\nWarning: ${warn}` : ""}`;
+    }
+    if (runtime) {
+      await runtime.stop();
+      runtime = null;
+      runtimeProfile = null;
+    }
+    registerTools();
+    runtimeProfile = profileName;
+    sessionGeneration++;
+    const myGeneration = sessionGeneration;
+    const next = new ProfileRuntime({ profileName, host });
+    runtime = next;
+    await next.start();
+    if (myGeneration !== sessionGeneration) return "Attachment superseded by a session change.";
+    const warn = opts.persist === false ? null : persistSelection(profileName);
+    let summary: string;
+    if (next.blockError) {
+      summary = `Profile "${profileName}" attached but BLOCKED (${next.blockError.code}): ${next.blockError.message}`;
+    } else if (next.status === "uninitialized") {
+      summary = `Profile "${profileName}" attached but not initialized. Run /dc init locally.`;
+    } else if (next.status === "ready") {
+      summary = `Profile "${profileName}" attached and ready.\n${await next.command("status")}`;
+    } else {
+      summary = `Profile "${profileName}" attached (state: ${next.status}).`;
+    }
+    if (opts.announce) {
+      host.notify(`Delta Chat profile "${profileName}" attached to this Pi session.`, "info");
+    }
+    return `${summary}${warn ? `\nWarning: ${warn}` : ""}`;
+  }
+
+  // The local /dc command is always available so an existing no-profile
+  // session can hot-attach via `/dc attach <profile>`. It stays inert until
+  // invoked; no Core/tools/instructions exist without an attachment.
+  pi.registerCommand("dc", {
+    description:
+      "Delta Chat profile administration: /dc attach <profile>|init|pair|trust|revoke|chats|mode|pause|resume|status|pending|resolve",
+    getArgumentCompletions: (prefix: string) => {
+      const p = prefix.trim().toLowerCase();
+      const matches = SUBS.filter((s) => s.startsWith(p));
+      return matches.length ? matches.map((s) => ({ value: s, label: s })) : null;
+    },
+    handler: async (args: string, ctx: ExtensionCommandContext) => {
+      latestCtx = ctx;
+      const parts = args.trim().split(/\s+/).filter(Boolean);
+      const sub = (parts[0] ?? "").toLowerCase();
+      if (sub === "attach" || sub === "use") {
+        if (parts.length !== 2) {
+          ctx.ui.notify("Usage: /dc attach <profile-name>", "warning");
+          return;
+        }
+        const out = await attachProfile(parts[1]!, ctx, { persist: true, announce: true });
+        ctx.ui.notify(out, out.startsWith("Profile") && out.includes("BLOCKED") ? "warning" : "info");
+        return;
+      }
+      if (!runtime) {
+        if (sub === "" || sub === "help") {
+          ctx.ui.notify(
+            "No Delta Chat profile is attached to this Pi session. Run /dc attach <profile-name> to attach an existing or new profile here (conversation is preserved), or launch pi --dc-profile <name>. Fresh sessions stay inert until you attach.",
+            "info",
+          );
+        } else if (sub === "status") {
+          ctx.ui.notify("No Delta Chat profile attached. Use /dc attach <profile-name>.", "info");
+        } else {
+          ctx.ui.notify(
+            `No Delta Chat profile attached (ignored /dc ${sub}). Run /dc attach <profile-name> first.`,
+            "warning",
+          );
+        }
+        return;
+      }
+      const out = await runtime.command(args);
+      ctx.ui.notify(out, "info");
+    },
+  });
+
+  pi.on("session_start", async (event, ctx) => {
     latestCtx = ctx;
     const sel = selection();
     if (sel.error) {
       ctx.ui.notify(`pi-deltachat: ${sel.error}`, "error");
       return;
     }
-    if (!sel.name) {
-      // No explicit profile: remain inert.
+    const key = host.sessionRef();
+    let saved: SessionSelection | null = null;
+    if (key) {
+      try {
+        saved = loadSessionSelection(key);
+      } catch (err) {
+        if (!sel.name) {
+          ctx.ui.notify(`pi-deltachat: ${(err as Error).message}`, "error");
+          return;
+        }
+        ctx.ui.notify(
+          `pi-deltachat: ignoring unreadable saved session selection because --dc-profile was explicit: ${(err as Error).message}`,
+          "warning",
+        );
+      }
+    }
+    let selectedProfile: string | null = null;
+    let source: "flag" | "session" | null = null;
+    if (sel.name) {
+      selectedProfile = sel.name;
+      source = "flag";
+      if (saved && saved.profile !== sel.name) {
+        ctx.ui.notify(
+          `pi-deltachat: explicit --dc-profile "${sel.name}" overrides saved session profile "${saved.profile}"`,
+          "warning",
+        );
+      }
+    } else if (saved) {
+      selectedProfile = saved.profile;
+      source = "session";
+    }
+    if (!selectedProfile) {
+      // No profile selected: remain inert (no Core, tools or instructions).
+      // The /dc command stays available for explicit /dc attach.
       return;
     }
-    registerResources();
-    if (runtime && runtimeProfile === sel.name && runtime.status !== "stopped") {
+    if (runtime && runtimeProfile === selectedProfile && runtime.status !== "stopped") {
       await runtime.start();
+      if (source === "flag" && saved && saved.profile !== selectedProfile) {
+        persistSelection(selectedProfile);
+      }
       return;
     }
     if (runtime) {
       await runtime.stop();
       runtime = null;
+      runtimeProfile = null;
     }
-    runtimeProfile = sel.name;
+    registerTools();
+    runtimeProfile = selectedProfile;
     sessionGeneration++;
     const myGeneration = sessionGeneration;
-    runtime = new ProfileRuntime({
-      profileName: sel.name,
-      host,
-    });
+    runtime = new ProfileRuntime({ profileName: selectedProfile, host });
     await runtime.start();
     if (myGeneration !== sessionGeneration) return;
+    // A flag launch does not create session-selection state for an
+    // uninitialized profile; only update an existing selection when the
+    // explicit flag overrides it. `/dc attach` always persists its selection.
+    let warn: string | null = null;
+    if (source === "flag" && saved && saved.profile !== selectedProfile) {
+      warn = persistSelection(selectedProfile);
+    }
+    if (warn) ctx.ui.notify(`pi-deltachat: ${warn}`, "warning");
+    if (source === "session") {
+      ctx.ui.notify(
+        `pi-deltachat: profile "${selectedProfile}" reattached from saved session selection.`,
+        "info",
+      );
+    } else if (event.reason === "reload") {
+      ctx.ui.notify(`pi-deltachat: profile "${selectedProfile}" reattached after reload.`, "info");
+    }
   });
 
   pi.on("session_shutdown", async () => {

@@ -27,7 +27,7 @@ Sample sizes: one concurrent run per configuration; per-profile startup, idle RS
 
 Live message latency was not sampled by `scripts/perf-measure.mjs`. See `docs/live-acceptance-result.json` for measured request/reply/conclusion latencies from the separate live acceptance run (different setup and timing; not directly comparable).
 
-Reference metrics currently in that file (3 agents + phone stand-in, deterministic mock model, real relay): requestLatencyMs=3511, replyLatencyMs=6527, conclusionLatencyMs=9039, offlineReplyMs=6611 (total live acceptance 71.7 s). These are end-to-end protocol latencies including debounce (2 s), relay delivery and real Pi tool turns; they are not Core RPC timings.
+Reference metrics currently in that file (3 agents + phone stand-in, deterministic mock model, real relay): requestLatencyMs=3349, replyLatencyMs=5861, conclusionLatencyMs=8878, offlineReplyMs=6611 (total live acceptance 71.4 s). These are end-to-end protocol latencies including debounce (2 s), relay delivery and real Pi tool turns; they are not Core RPC timings.
 
 ## Methodology
 

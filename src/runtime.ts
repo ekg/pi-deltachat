@@ -3466,6 +3466,7 @@ export class ProfileRuntime {
         case "help":
           return [
             "Usage: /dc <command>",
+            "/dc attach <profile>   (attach/switch this Pi session to a profile)",
             "/dc init [relay-url|DCACCOUNT:...|custom]",
             "/dc pair [invite]",
             "/dc trust <contact-ref> operator|peer <alias>",

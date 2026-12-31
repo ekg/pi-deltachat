@@ -31,7 +31,7 @@ The executable probes live in `probes/` and are independent of the extension:
 | --- | --- | --- | --- |
 | Identity | `probes/identity-probe.mjs` | [`docs/probes/identity.md`](probes/identity.md) | Offline **15 PASS / 0 FAIL / 1 SKIP**; live **22 PASS / 0 FAIL** through ID-22 (optional third-account phase not asserted); key derivation verified live in acceptance: vCard `KEY` public key → RFC 4880 fingerprint equals QR fingerprint |
 | Inbound/outbound/scan | `probes/message-probe.mjs` | [`docs/probes/messages.md`](probes/messages.md) | Live run: **25 PASS / 0 FAIL / 1 UNTESTED** (17159 ms); offline fallback 5 PASS / 15 UNTESTED as marked |
-| Pi extension API | isolated `/tmp` probe | [`docs/research/pi-api.md`](research/pi-api.md) | Verified flag parsing, dynamic command, `sendMessage` custom-message persistence with `details`, RPC/TUI lifecycle, reload behavior |
+| Pi extension API | isolated `/tmp` probe + `scripts/pack-tui-check.mjs` | [`docs/research/pi-api.md`](research/pi-api.md) | Verified flag parsing, dynamic command/tools after startup, hot `/dc attach` + `/reload` reattach, `sendMessage` custom-message persistence with `details`, RPC/TUI lifecycle, reload behavior |
 | Core source | tag `v2.73.0` tarball + local generated types | [`docs/research/core-source.md`](research/core-source.md) | Method signatures, source links, gaps |
 | Live extension acceptance | `scripts/live-acceptance.mjs` | [`docs/live-acceptance-result.json`](live-acceptance-result.json) | Real relay, real Core, real Pi tool loop with deterministic mock model; see result file |
 
@@ -111,8 +111,13 @@ change was required; the ordinary contact object is never used as identity.
   peerDependencies only. Local package installs do not npm-install dependencies,
   so run `npm install` before `pi install /path/to/pi-deltachat`.
 - Commands receive raw args and run even while RPC streaming; extension
-  commands are handled without model/auth. With no profile the `/dc` command and
-  tools are not registered at all.
+  commands are handled without model/auth. The local `/dc` command is always
+  registered (even with no profile) so an existing session can run `/dc attach
+  <profile>`; no `dc_*` tools, Core child, state or prompt instructions exist
+  until a profile is attached or `--dc-profile` is supplied. Dynamic
+  `registerTool()` after startup exposes the four tools in the same session;
+  an explicit per-session attachment record (`deltachat/sessions/`) lets
+  `/reload` reattach without a restart or `--dc-profile` flag.
 - Tools use strict TypeBox schemas with `additionalProperties: false`; errors
   return `isError: true` with stable JSON `{error:{code,message,details?}}`.
 - Inbound handoff uses `pi.sendMessage({customType:"pi-deltachat.inbound",

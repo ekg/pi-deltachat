@@ -4,7 +4,7 @@
  *
  * Packs the repository, installs the tarball into an isolated --agent-dir
  * under /tmp, then verifies:
- *   1. inert startup with no --dc-profile (no /dc, no Core, no state dir)
+ *   1. inert startup with no --dc-profile (only local /dc attach, no Core/tools/state)
  *   2. uninitialized profile (--dc-profile): /dc status, four dc_* tools, no Core
  *   3. /dc init on a disposable profile over the real chatmail relay
  *      (default https://nine.testrun.org/new), identity + owner-only state files
@@ -551,8 +551,15 @@ async function main() {
     rpc = new RpcSession({ agentDir, workspace, profile: null, name: "rpc-noprofile" });
     const noProfileCommands = await rpc.start();
     const noProfileCmdList = (noProfileCommands.data?.commands ?? []).map((c) => c.name);
-    check("no --dc-profile: /dc command is not registered", !noProfileCmdList.includes("dc"), `commands=${noProfileCmdList.join(",")}`);
+    check("no --dc-profile: only the local /dc attach command is registered", noProfileCmdList.includes("dc"), `commands=${noProfileCmdList.join(",")}`);
     check("no --dc-profile: no extension load error on stderr", !/Failed to load extension|Error:/.test(rpc.stderr), rpc.stderr.trim().split("\n")[0] || "(stderr empty)");
+    const noProfileStatus = await rpc.prompt("/dc status");
+    const noProfileStatusText = await rpc.notificationText(noProfileStatus);
+    check(
+      "no --dc-profile: /dc status explains how to hot-attach",
+      /No Delta Chat profile attached/.test(noProfileStatusText) && /\/dc attach <profile-name>/.test(noProfileStatusText),
+      noProfileStatusText.split("\n")[0],
+    );
     check("no --dc-profile: no Core child process", corePidsUnder(agentDir).length === 0, `pids=${corePidsUnder(agentDir).join(",") || "none"}`);
     check("no --dc-profile: no Delta Chat state dir created", !fs.existsSync(stateDir), `exists=${fs.existsSync(stateDir)}`);
     const noProfileTurn = await rpc.prompt("hello", { waitSettled: true, timeoutMs: 90000 });
@@ -679,12 +686,62 @@ async function main() {
       summary.rpcRuns.push(runInfo);
     }
 
+    // ---- 6b. hot attach in an existing no-profile RPC session -------------
+    rpc = new RpcSession({ agentDir, workspace, profile: null, name: "rpc-hotattach" });
+    const hotCommands = await rpc.start();
+    check(
+      "hot attach: /dc command available without --dc-profile",
+      Boolean((hotCommands.data?.commands ?? []).find((c) => c.name === "dc")),
+    );
+    const hotBefore = await rpc.prompt("/dc status");
+    const hotBeforeText = await rpc.notificationText(hotBefore);
+    check("hot attach: no profile attached initially", /No Delta Chat profile attached/.test(hotBeforeText), hotBeforeText.split("\n")[0]);
+    const hotPreTurn = await rpc.prompt("hello before attach", { waitSettled: true, timeoutMs: 90000 });
+    const hotPreTools = mock.requests[mock.requests.length - 1]?.tools ?? [];
+    check(
+      "hot attach: no dc_* tools before attach",
+      Boolean(hotPreTurn.settled) && !hotPreTools.some((t) => t.startsWith("dc_")),
+      `tools=${hotPreTools.join(",")}`,
+    );
+    const hotAttach = await rpc.prompt(`/dc attach ${PROFILE}`, { timeoutMs: 90000 });
+    const hotAttachText = await rpc.notificationText(hotAttach);
+    check(
+      "hot attach: /dc attach attaches initialized profile and reports ready",
+      /Profile "dcpack" attached and ready/.test(hotAttachText) && /profile: dcpack \(ready\)/.test(hotAttachText),
+      hotAttachText.split("\n").slice(0, 3).join(" | "),
+    );
+    const hotAfter = await rpc.prompt("/dc status", { timeoutMs: 30000 });
+    const hotAfterText = await rpc.notificationText(hotAfter);
+    check("hot attach: /dc status ready without restarting Pi", /profile: dcpack \(ready\)/.test(hotAfterText), hotAfterText.split("\n")[0]);
+    const hotCorePids = corePidForProfile(agentDir, PROFILE);
+    check("hot attach: exactly one Core child after attach", hotCorePids.length === 1, `pids=${hotCorePids.join(",")}`);
+    const hotPostTurn = await rpc.prompt("hello after attach", { waitSettled: true, timeoutMs: 90000 });
+    const hotPostReq = mock.requests[mock.requests.length - 1];
+    check(
+      "hot attach: dc_* tools and guidance appear in same session",
+      Boolean(hotPostTurn.settled) &&
+        expectedTools.every((t) => hotPostReq?.tools?.includes(t)) &&
+        Boolean(hotPostReq?.systemText?.includes("## Delta Chat messaging")),
+      `tools=${(hotPostReq?.tools ?? []).join(",")}`,
+    );
+    const selectionDir = path.join(stateDir, "sessions");
+    const selectionFiles = fs.existsSync(selectionDir) ? fs.readdirSync(selectionDir).filter((f) => f.endsWith(".json")) : [];
+    check(
+      "hot attach: per-session selection persisted owner-only for /reload",
+      selectionFiles.length >= 1 && selectionFiles.every((f) => (fs.statSync(path.join(selectionDir, f)).mode & 0o777) === 0o600),
+      `files=${selectionFiles.length}`,
+    );
+    const hotExit = await rpc.stop();
+    await sleep(600);
+    check("hot attach: Pi exits cleanly", hotExit.code === 0 || hotExit.code === null, `exit=${JSON.stringify(hotExit)}`);
+    check("hot attach: zero Core children after stop", corePidForProfile(agentDir, PROFILE).length === 0);
+
     // ---- 7. interactive TUI via isolated tmux server ------------------------
     if (SKIP_TUI) {
       note("TUI checks", "skipped by --skip-tui");
     } else {
       TMUX(["kill-server"]);
-      const tuiCmd = `cd ${JSON.stringify(workspace)} && exec env PI_OFFLINE=1 PI_SKIP_VERSION_CHECK=1 ${JSON.stringify(PI_BIN)} --agent-dir ${JSON.stringify(agentDir)} --dc-profile ${PROFILE} --provider mock --model mock-model`;
+      const tuiCmd = `cd ${JSON.stringify(workspace)} && exec env PI_OFFLINE=1 PI_SKIP_VERSION_CHECK=1 ${JSON.stringify(PI_BIN)} --agent-dir ${JSON.stringify(agentDir)} --provider mock --model mock-model`;
       TMUX(["new-session", "-d", "-s", TUI_SESSION, "-x", "160", "-y", "50", tuiCmd]);
       tuiStarted = true;
       await waitFor(
@@ -696,12 +753,16 @@ async function main() {
         "TUI startup showing packed-installed extension",
       );
       check("TUI starts interactively with the packed-installed package", true, "extension listed in startup header");
-
+      check("TUI without --dc-profile is inert before attach", corePidForProfile(agentDir, PROFILE).length === 0);
       await tuiSend("/dc status");
-      await waitFor(() => tuiCapture().includes(`profile: ${PROFILE} (ready)`), 40000, "TUI /dc status ready");
+      await waitFor(() => tuiCapture().includes("No Delta Chat profile attached"), 40000, "TUI no-profile status");
+      check("TUI no-profile /dc status explains hot attach", true);
+      await tuiSend(`/dc attach ${PROFILE}`);
+      await waitFor(() => tuiCapture().includes(`profile: ${PROFILE} (ready)`), 90000, "TUI hot attach ready");
+      check("TUI /dc attach attaches profile in existing session", tuiCapture().includes(`Profile "${PROFILE}" attached and ready`), "hot attach notification observed");
       const statusCap = tuiCapture();
       const statusLines = statusCap.split("\n").filter((l) => /profile:|identity:|core:|workspace:/.test(l)).slice(-6);
-      check("TUI /dc status reports ready", statusCap.includes(`profile: ${PROFILE} (ready)`), statusLines.join(" | "));
+      check("TUI /dc status reports ready after hot attach", statusCap.includes(`profile: ${PROFILE} (ready)`), statusLines.join(" | "));
       const tuiCoreBefore = corePidForProfile(agentDir, PROFILE);
       summary.tui = { corePidsBeforeReload: tuiCoreBefore };
       check("TUI: exactly one Core child while running", tuiCoreBefore.length === 1, `pids=${tuiCoreBefore.join(",")}`);
@@ -718,6 +779,8 @@ async function main() {
       const tuiCoreAfter = corePidForProfile(agentDir, PROFILE);
       summary.tui.corePidsAfterReload = tuiCoreAfter;
       check("TUI: exactly one Core child after /reload", tuiCoreAfter.length === 1 && tuiCoreAfter[0] !== oldCorePid, `before=${tuiCoreBefore.join(",")} after=${tuiCoreAfter.join(",")}`);
+      // The new Core child (above) plus post-reload /dc status ready prove the
+      // hot-attached profile was reattached from the saved session selection.
       check("TUI: pre-reload Core child was torn down", !isPidAlive(oldCorePid), `oldPid=${oldCorePid} alive=${isPidAlive(oldCorePid)}`);
 
       const capBeforePostStatus = tuiCapture();
